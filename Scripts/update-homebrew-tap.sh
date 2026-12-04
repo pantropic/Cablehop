@@ -14,7 +14,7 @@ DMG="dist/Cablehop-$VERSION.dmg"
 [[ -f $CASK ]] || { echo "No cask at $CASK (set HOMEBREW_TAP_DIR)" >&2; exit 1; }
 [[ -f $DMG ]] || { echo "No $DMG: run ./Scripts/release.sh first" >&2; exit 1; }
 
-URL="https://github.com/negasonicteenagewarperson/Cablehop/releases/download/v$VERSION/Cablehop-$VERSION.dmg"
+URL="https://github.com/pantropic/Cablehop/releases/download/v$VERSION/Cablehop-$VERSION.dmg"
 SHA=$(shasum -a 256 "$DMG" | cut -d' ' -f1)
 
 # The published file must be the one built here, or Homebrew would refuse it as tampered.
