@@ -21,6 +21,7 @@ ditto -c -k --sequesterRsrc --keepParent build/Cablehop.app "$DIST/$NAME.zip"
 
 (cd "$DIST" && shasum -a 256 "$NAME.dmg" "$NAME.zip" > SHA256SUMS.txt)
 # Sign the checksum list; the in-app updater only installs releases signed with this key.
-swift Scripts/sign-release.swift "$DIST/SHA256SUMS.txt"
+# SKIP_SIGNING=1 is for builds without the key (see .github/workflows/release.yml).
+[[ -n ${SKIP_SIGNING:-} ]] || swift Scripts/sign-release.swift "$DIST/SHA256SUMS.txt"
 echo "Release $VERSION ready in $DIST/:"
 ls -lh "$DIST"

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.8
+
+### Fixed
+- Updates and links point to the project's new address, github.com/pantropic/Cablehop.
+- adb's background server can no longer leave Cablehop waiting forever.
+- File transfer mode: replacing a file keeps the old one until the new copy has arrived, cancelling one
+  transfer no longer affects another, and a dropped session is reopened.
+- Folder sync creates missing folders, and copies files that changed without changing size.
+- Every way of uploading now asks before replacing files.
+- Drags into Finder can be cancelled.
+- Fixes to search, copy and paste, Wi-Fi pairing with IPv6, the updater and the logs window.
+
 ## 2.7
 
 Includes everything from 2.6 (Unmount).
