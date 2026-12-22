@@ -539,3 +539,41 @@ struct TestIsolationTests {
         #expect(!LogStore.shared.directory.path.contains("Library/Logs"))
     }
 }
+
+@Suite("Edge cases")
+struct EdgeCaseTests {
+    @Test func searchTextIsLiteral() {
+        #expect(ADB.escapeGlob("a*b?[1]\\") == "a\\*b\\?\\[1\\]\\\\")
+    }
+
+    @Test func diskSpaceSurvivesAWrappedDeviceName() {
+        let whole = ADB.parseDiskFree("/dev/fuse 100 40 60 40% /storage/emulated")
+        let wrapped = ADB.parseDiskFree("100 40 60 40% /storage/emulated")
+        #expect(whole?.total == 102_400 && whole?.free == 61_440)
+        #expect(wrapped?.total == 102_400 && wrapped?.free == 61_440)
+    }
+
+    @Test(arguments: ["/sdcard/DCIM", "/storage/emulated/0/DCIM", "/storage/emulated/0/android", "/sdcard/Android/"])
+    func systemFoldersUnderAnyName(_ path: String) {
+        #expect(RemotePath.isProtected(path))
+    }
+
+    @Test func ipv6HostKeepsItsColons() {
+        #expect(MDNSService.host(of: "fe80::1:5555") == "fe80::1")
+        #expect(MDNSService.host(of: "192.168.1.5:37099") == "192.168.1.5")
+    }
+
+    @Test func syncNoticesNewerFilesOfTheSameSize() {
+        let old = FileStamp(size: 5, modified: 100), new = FileStamp(size: 5, modified: 200)
+        #expect(SyncPlanner.needsCopy(new, over: old))
+        #expect(!SyncPlanner.needsCopy(old, over: new))
+        #expect(!SyncPlanner.needsCopy(FileStamp(size: 5, modified: 101), over: old))
+        #expect(SyncPlanner.needsCopy(old, over: nil))
+    }
+
+    @Test func storagesWithTheSameNameStayReachable() {
+        let storage = { (id: UInt32, name: String) in MTPStorage(id: id, description: name, capacity: 0, free: 0) }
+        let paths = MTPFileSystem.rootPaths([storage(1, "Phone"), storage(2, "SD"), storage(3, "SD"), storage(4, "..")])
+        #expect(paths == ["/sdcard", "/storage/SD", "/storage/SD 2", "/storage/Untitled"])
+    }
+}

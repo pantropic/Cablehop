@@ -29,6 +29,11 @@ final class Transfer: Identifiable {
     var startedAt: Date?
     @ObservationIgnored var runner: PTYProcess?
     @ObservationIgnored var cancelToken: CancelToken?
+    /// True from the start of a copy until it has fully stopped, which is later than a cancel.
+    @ObservationIgnored var isBusy = false
+    @ObservationIgnored var stopExternal: (() -> Void)?
+    /// A drag into Finder that's creating a new item, so a half-finished one can be removed.
+    @ObservationIgnored var ownsDestination = false
 
     init(serial: String, direction: TransferDirection, name: String, source: String, destination: String,
          isDirectory: Bool, totalBytes: Int64? = nil) {
@@ -81,9 +86,19 @@ final class Transfer: Identifiable {
     }
 }
 
+/// An upload waiting for the person to decide what happens to same-named items.
+struct PendingUpload {
+    let urls: [URL]
+    let serial: String
+    let dir: String
+    let conflicts: Set<String>
+}
+
 @MainActor
 @Observable
 final class TransferManager {
+    var pendingUpload: PendingUpload?
+    var uploadError: String?
     private(set) var items: [Transfer] = []
     /// Bumped whenever a transfer finishes, so file browsers know to refresh.
     private(set) var completionTick = 0
@@ -126,6 +141,8 @@ final class TransferManager {
         transfer.isExternal = true
         transfer.state = .running
         transfer.startedAt = Date()
+        transfer.cancelToken = CancelToken()
+        transfer.ownsDestination = !FileManager.default.fileExists(atPath: destination.path)
         items.append(transfer)
         pump()
         return transfer
@@ -133,6 +150,16 @@ final class TransferManager {
 
     func endExternal(_ transfer: Transfer?, error: Error?) {
         guard let transfer else { return }
+        transfer.cancelToken = nil
+        transfer.stopExternal = nil
+        if transfer.state == .cancelled {
+            Log.info("Cancelled \(transfer.logLabel)", .transfer)
+            record(transfer)
+            lastCompleted = transfer
+            completionTick += 1
+            pump()
+            return
+        }
         if let error {
             Log.error("Drag to Finder failed for \(transfer.logLabel): \(error.localizedDescription)", .transfer)
         } else {
@@ -168,6 +195,40 @@ final class TransferManager {
 
     var activeCount: Int { items.filter { $0.state.isActive }.count }
 
+    /// Sends Mac files into a phone folder, asking first if that would replace anything. Every way of
+    /// uploading goes through here.
+    func upload(_ urls: [URL], to dir: String, browser: FileBrowserModel) {
+        let urls = urls.filter(\.isFileURL)
+        guard !urls.isEmpty else { return }
+        guard dir != "/" else {
+            uploadError = "Files can't be added to the phone's root. Choose a folder such as Internal Storage."
+            return
+        }
+        if dir == browser.path && browser.isListingCurrent {
+            confirmUpload(urls, serial: browser.serial, to: dir, existing: browser.files)
+            return
+        }
+        // Another folder, or one still loading: look inside it first.
+        Task {
+            do {
+                let existing = try await browser.existingFiles(in: dir)
+                confirmUpload(urls, serial: browser.serial, to: dir, existing: existing)
+            } catch {
+                Log.warning("Upload not started, couldn't check \(dir): \(error.localizedDescription)", .files)
+                uploadError = "Nothing was sent, because the folder couldn't be checked for files with the same names. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func confirmUpload(_ urls: [URL], serial: String, to dir: String, existing: [RemoteFile]) {
+        let conflicts = FileBrowserModel.uploadConflicts(urls, existing: existing)
+        if conflicts.isEmpty {
+            push(urls, serial: serial, to: dir)
+        } else {
+            pendingUpload = PendingUpload(urls: urls, serial: serial, dir: dir, conflicts: conflicts)
+        }
+    }
+
     func push(_ urls: [URL], serial: String, to remoteDir: String) {
         startedTick += 1
         for url in urls {
@@ -177,9 +238,12 @@ final class TransferManager {
                                     source: url.path, destination: remoteDir, isDirectory: isDir.boolValue)
             items.append(transfer)
             if isDir.boolValue {
-                Task.detached(priority: .utility) {
-                    let size = LocalFiles.totalSize(of: url)
-                    await MainActor.run { transfer.totalBytes = size }
+                // File-transfer folders are measured once, when the copy starts.
+                if !Phones.isMTP(serial) {
+                    Task.detached(priority: .utility) {
+                        let size = LocalFiles.totalSize(of: url)
+                        await MainActor.run { transfer.totalBytes = size }
+                    }
                 }
             } else {
                 transfer.totalBytes = LocalFiles.size(of: url)
@@ -242,6 +306,7 @@ final class TransferManager {
             transfer.state = .cancelled
             transfer.runner?.cancel()
             transfer.cancelToken?.cancel()
+            transfer.stopExternal?()
         default: break
         }
         pump()
@@ -264,13 +329,24 @@ final class TransferManager {
     /// Quitting: the copies won't get to tidy up after themselves, so remove half-finished downloads here.
     func cancelAllBeforeQuit() {
         let downloads = items.filter { $0.state == .running && $0.direction == .pull && !$0.isExternal }
+        let dragOuts = items.filter { $0.state == .running && $0.isExternal && $0.ownsDestination }
         cancelAll()
         for transfer in downloads { try? FileManager.default.removeItem(atPath: transfer.partialPath) }
+        for transfer in dragOuts { try? FileManager.default.removeItem(atPath: transfer.destination) }
     }
 
     func retry(_ transfer: Transfer) {
-        guard !transfer.state.isActive else { return }
-        if transfer.direction == .pull && !transfer.isExactPath { reservedPaths.insert(transfer.destination) }
+        // A cancelled copy may still be stopping; starting again now would let the two collide.
+        guard !transfer.state.isActive, !transfer.isBusy else { return }
+        if transfer.direction == .pull && !transfer.isExactPath {
+            var destination = URL(fileURLWithPath: transfer.destination)
+            if reservedPaths.contains(destination.path) || FileManager.default.fileExists(atPath: destination.path) {
+                destination = Self.uniqueDestination(in: destination.deletingLastPathComponent(),
+                                                     name: RemotePath.safeLocalName(transfer.name), reserved: reservedPaths)
+                transfer.moveDestination(to: destination.path)
+            }
+            reservedPaths.insert(destination.path)
+        }
         transfer.state = .queued
         transfer.progress = 0
         transfer.detail = ""
@@ -297,7 +373,7 @@ final class TransferManager {
 
     private func pump() {
         while items.filter({ $0.state == .running }).count < maxConcurrent,
-              let next = items.first(where: { $0.state == .queued }) {
+              let next = items.first(where: { $0.state == .queued && !isDestinationInUse($0) }) {
             start(next)
         }
         let active = activeCount
@@ -318,6 +394,14 @@ final class TransferManager {
         }
     }
 
+    /// Two downloads to one place share a partial file, so they take turns.
+    private func isDestinationInUse(_ transfer: Transfer) -> Bool {
+        transfer.direction == .pull && items.contains {
+            $0.id != transfer.id && $0.direction == .pull && $0.destination == transfer.destination
+                && ($0.isBusy || $0.state == .running)
+        }
+    }
+
     private func start(_ transfer: Transfer) {
         Log.info("Started \(transfer.logLabel)", .transfer)
         if Phones.isMTP(transfer.serial) {
@@ -330,16 +414,22 @@ final class TransferManager {
         }
         transfer.state = .running
         transfer.startedAt = Date()
+        transfer.isBusy = true
         switch transfer.direction {
-        case .push where transfer.destinationIsFolder:
-            // adb treats a missing destination folder as a new *file* name, so make sure the folder exists.
-            Task {
-                _ = try? await ADB.shell(transfer.serial, "mkdir -p -- \(ADB.quote(transfer.destination))")
-                guard transfer.state == .running else { return }  // cancelled meanwhile
-                launch(transfer, adb: adb, args: ["-s", transfer.serial, "push", transfer.source, transfer.destination + "/"])
-            }
         case .push:
-            launch(transfer, adb: adb, args: ["-s", transfer.serial, "push", transfer.source, transfer.destination])
+            // adb treats a missing destination folder as a new *file* name, and can't push into a folder
+            // that doesn't exist yet, so make sure it does.
+            let intoFolder = transfer.destinationIsFolder
+            let folder = intoFolder ? transfer.destination : RemotePath.parent(transfer.destination)
+            let target = intoFolder ? transfer.destination + "/" : transfer.destination
+            Task {
+                _ = try? await ADB.shell(transfer.serial, "mkdir -p -- \(ADB.quote(folder))")
+                guard transfer.state == .running else {  // cancelled meanwhile
+                    transfer.isBusy = false
+                    return
+                }
+                launch(transfer, adb: adb, args: ["-s", transfer.serial, "push", transfer.source, target])
+            }
         case .pull:
             try? FileManager.default.removeItem(atPath: transfer.partialPath)
             launch(transfer, adb: adb, args: ["-s", transfer.serial, "pull", "-a", transfer.source, transfer.partialPath])
@@ -352,6 +442,7 @@ final class TransferManager {
     private func startMTP(_ transfer: Transfer) {
         transfer.state = .running
         transfer.startedAt = Date()
+        transfer.isBusy = true
         guard let fs = Phones.mtp(transfer.serial) else {
             finish(transfer, code: 1, output: "", failure: "The phone is no longer connected.")
             return
@@ -363,7 +454,7 @@ final class TransferManager {
         let token = CancelToken()
         transfer.cancelToken = token
         let job = MTPJob(direction: transfer.direction, source: transfer.source, destination: transfer.destination,
-                         partial: transfer.partialPath, exact: transfer.isExactPath, isDirectory: transfer.isDirectory)
+                         partial: transfer.partialPath, exact: transfer.isExactPath)
         Task {
             let started = Date()
             if transfer.direction == .pull && (transfer.totalBytes == nil || transfer.isDirectory) {
@@ -372,7 +463,9 @@ final class TransferManager {
             if transfer.direction == .push && transfer.totalBytes == nil {
                 // Folder uploads: measure before starting, so progress moves from the first byte.
                 let url = URL(fileURLWithPath: job.source)
-                transfer.totalBytes = try? await onBackground { LocalFiles.totalSize(of: url) }
+                transfer.totalBytes = try? await onBackground {
+                    LocalFiles.totalSize(of: url, includingHidden: false)  // file transfer skips hidden files
+                }
             }
             let result = await job.run(fs: fs, cancel: token) { done in
                 Task { @MainActor in
@@ -400,9 +493,10 @@ final class TransferManager {
             guard let percent = TransferOutput.lastPercent(in: chunk) else { return }
             Task { @MainActor in transfer?.updateProgress(Double(percent) / 100) }
         }
-        runner.onExit = { [weak self, weak transfer] code, output in
+        // Holds the transfer (until finish drops the runner), so clearing the list can't skip the cleanup.
+        runner.onExit = { [weak self] code, output in
             Task { @MainActor in
-                guard let self, let transfer else { return }
+                guard let self else { return }
                 self.finish(transfer, code: code, output: output)
             }
         }
@@ -410,6 +504,8 @@ final class TransferManager {
             try runner.start()
         } catch {
             transfer.runner = nil
+            transfer.isBusy = false
+            reservedPaths.remove(transfer.destination)
             transfer.state = .failed(error.localizedDescription)
             batchFailed += 1
             pump()
@@ -419,6 +515,7 @@ final class TransferManager {
     private func finish(_ transfer: Transfer, code: Int32, output: String, failure explicitFailure: String? = nil) {
         transfer.runner = nil
         transfer.cancelToken = nil
+        transfer.isBusy = false
         reservedPaths.remove(transfer.destination)
         let fm = FileManager.default
         let partial = transfer.partialPath
@@ -437,6 +534,7 @@ final class TransferManager {
                                                   reserved: reservedPaths)
                     transfer.moveDestination(to: dest.path)
                 }
+                if !isMTP && transfer.isDirectory { LocalFiles.sanitizeNames(under: URL(fileURLWithPath: partial)) }
                 if fm.fileExists(atPath: dest.path) {
                     _ = try fm.replaceItemAt(dest, withItemAt: URL(fileURLWithPath: partial))
                 } else {
@@ -478,7 +576,6 @@ private struct MTPJob: Sendable {
     let destination: String
     let partial: String
     let exact: Bool
-    let isDirectory: Bool
 
     /// Returns the number of bytes copied.
     func run(fs: MTPFileSystem, cancel: CancelToken, progress: @escaping @Sendable (UInt64) -> Void) async -> Result<UInt64, Error> {
@@ -491,12 +588,13 @@ private struct MTPJob: Sendable {
                     return copied
                 case .push:
                     let url = URL(fileURLWithPath: source)
+                    var sent: UInt64 = 0
                     if exact {
-                        try fs.upload(url, toExactPath: destination, cancel: cancel, progress: progress)
+                        try fs.upload(url, toExactPath: destination, cancel: cancel) { sent = $0; progress($0) }
                     } else {
-                        try fs.upload(url, into: destination, cancel: cancel, progress: progress)
+                        try fs.upload(url, into: destination, cancel: cancel) { sent = $0; progress($0) }
                     }
-                    return UInt64(isDirectory ? LocalFiles.totalSize(of: url) : LocalFiles.size(of: url))
+                    return sent
                 case .install:
                     return 0
                 }
@@ -561,11 +659,41 @@ enum LocalFiles {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
-    static func totalSize(of folder: URL) -> Int64 {
+    static func totalSize(of folder: URL, includingHidden: Bool = true) -> Int64 {
         var total: Int64 = 0
-        let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey])
+        let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey],
+                                                        options: includingHidden ? [] : [.skipsHiddenFiles])
         while let url = enumerator?.nextObject() as? URL { total += size(of: url) }
         return total
+    }
+
+    /// `name`, or "name 2", "name 3", … if it's already in `used` (ignoring case). Adds the result.
+    static func unusedName(_ name: String, in used: inout Set<String>) -> String {
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var candidate = name
+        var n = 2
+        while !used.insert(candidate.lowercased()).inserted {
+            candidate = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
+            n += 1
+        }
+        return candidate
+    }
+
+    /// Renames everything inside `folder` to a name that's safe on the Mac (see `RemotePath.safeLocalName`),
+    /// for folders copied by adb, which keeps the phone's names.
+    static func sanitizeNames(under folder: URL) {
+        let fm = FileManager.default
+        guard (try? fm.attributesOfItem(atPath: folder.path)[.type]) as? FileAttributeType == .typeDirectory,
+              let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return }
+        for name in names {
+            let child = folder.appendingPathComponent(name)
+            sanitizeNames(under: child)  // contents first; symlinks aren't followed
+            let safe = RemotePath.safeLocalName(name)
+            if safe != name {
+                try? fm.moveItem(at: child, to: TransferManager.uniqueDestination(in: folder, name: safe, reserved: []))
+            }
+        }
     }
 
     /// Regular, non-hidden files under `root`, keyed by relative path.

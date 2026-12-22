@@ -3,11 +3,13 @@ import Security
 
 enum ADBError: LocalizedError {
     case notFound
+    case noSuchFolder
     case failed(String)
 
     var errorDescription: String? {
         switch self {
         case .notFound: return "adb was not found. Install it with: brew install android-platform-tools"
+        case .noSuchFolder: return "This folder doesn't exist on the phone."
         case .failed(let message): return message
         }
     }
@@ -23,7 +25,19 @@ struct ADBResult {
 
 /// Thin async wrapper around the `adb` command-line tool.
 enum ADB {
-    static let path: String? = {
+    /// Looked up again until one is found, so installing adb doesn't need a restart.
+    static var path: String? {
+        pathLock.withLock {
+            if let found = foundPath, FileManager.default.isExecutableFile(atPath: found) { return found }
+            foundPath = locate()
+            return foundPath
+        }
+    }
+
+    private static let pathLock = NSLock()
+    nonisolated(unsafe) private static var foundPath: String?  // guarded by `pathLock`
+
+    private static func locate() -> String? {
         let fm = FileManager.default
         var candidates = [
             "/opt/homebrew/bin/adb",
@@ -47,7 +61,7 @@ enum ADB {
             return other
         }
         return nil
-    }()
+    }
 
     /// Google signs its platform tools with its Apple Developer ID (team EQHXZ8M8AV).
     static func isSignedByGoogle(_ path: String) -> Bool {
@@ -115,17 +129,8 @@ enum ADB {
                         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { job.kill(reason: .timedOut) }
                     }
 
-                    // Read stderr on another thread so a full pipe can never deadlock the process.
-                    let errBox = DataBox()
-                    let group = DispatchGroup()
-                    group.enter()
-                    DispatchQueue.global().async {
-                        errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        group.leave()
-                    }
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.wait()
-                    let errData = errBox.data
+                    let (outData, errData) = drain(outPipe.fileHandleForReading, errPipe.fileHandleForReading,
+                                                   while: process)
                     process.waitUntilExit()
 
                     switch job.killReason {
@@ -138,6 +143,37 @@ enum ADB {
         } onCancel: {
             job.kill(reason: .cancelled)
         }
+    }
+
+    /// Collects stdout and stderr until both close, or until shortly after `process` exits. A command that
+    /// starts adb's background server leaves that server holding the pipes open, so waiting for them to
+    /// close could hang for good.
+    private static func drain(_ out: FileHandle, _ err: FileHandle, while process: Process) -> (Data, Data) {
+        var fds = [pollfd(fd: out.fileDescriptor, events: Int16(POLLIN), revents: 0),
+                   pollfd(fd: err.fileDescriptor, events: Int16(POLLIN), revents: 0)]
+        var collected = [Data(), Data()]
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        var exitedAt: Date?
+        while fds.contains(where: { $0.fd >= 0 }) {
+            // Checked before polling: an empty poll after the exit means nothing more is coming.
+            if exitedAt == nil && !process.isRunning { exitedAt = Date() }
+            let ready = poll(&fds, nfds_t(fds.count), 100)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 && exitedAt != nil { break }
+            for i in fds.indices where fds[i].fd >= 0 && fds[i].revents != 0 {
+                let n = read(fds[i].fd, &buffer, buffer.count)
+                if n > 0 {
+                    collected[i].append(contentsOf: buffer[0..<n])
+                } else if n == 0 || (errno != EINTR && errno != EAGAIN) {
+                    fds[i].fd = -1  // closed; poll ignores negative descriptors
+                }
+            }
+            if let exitedAt, Date().timeIntervalSince(exitedAt) > 2 { break }
+        }
+        return (collected[0], collected[1])
     }
 
     /// Single-quotes a string for the device's /system/bin/sh.
@@ -163,33 +199,57 @@ enum ADB {
         else find \(q) -mindepth 1 -maxdepth 1 -exec stat -L -c '%F|%s|%Y|%n' {} + 2>/dev/null; fi
         """
         let r = try await run(["-s", serial, "shell", command])
-        if r.out.hasPrefix("__NOTDIR__") { throw ADBError.failed("This folder doesn't exist on the phone.") }
+        if r.out.hasPrefix("__NOTDIR__") { throw ADBError.noSuchFolder }
         if r.out.hasPrefix("__NOPERM__") { throw ADBError.failed("Android doesn't allow access to this folder.") }
         if r.out.isEmpty && r.code != 0 && !r.err.isEmpty { throw ADBError.failed(r.combined) }
         return parseStatLines(r.out)
     }
 
-    /// Finds files and folders under `root` whose names contain `query`.
+    /// Finds files and folders under `root` whose names contain `query`. Searching Internal Storage
+    /// also covers SD cards.
     static func search(serial: String, root: String, query: String, limit: Int = 500) async throws -> [RemoteFile] {
-        let command = "find \(quote(root + "/")) -iname \(quote("*" + query + "*")) -not -path '*/Android/data/*' "
+        var roots = quote(root + "/")
+        // Left unquoted so the phone's shell expands it; with no SD card, find skips the missing name.
+        if root == "/sdcard" { roots += " /storage/????-????/" }
+        let command = "find \(roots) -iname \(quote("*" + escapeGlob(query) + "*")) -not -path '*/Android/data/*' "
             + "-not -path '*/Android/obb/*' -exec stat -L -c '%F|%s|%Y|%n' {} + 2>/dev/null | head -n \(limit)"
         let r = try await run(["-s", serial, "shell", command], timeout: 120)
+        if r.code != 0 && r.out.isEmpty {
+            throw ADBError.failed(r.combined.isEmpty ? "The search failed." : r.combined)
+        }
         return parseStatLines(r.out)
     }
 
+    /// Makes `find -iname` treat every character of a search literally.
+    static func escapeGlob(_ text: String) -> String {
+        var escaped = ""
+        for character in text {
+            if "\\*?[]".contains(character) { escaped.append("\\") }
+            escaped.append(character)
+        }
+        return escaped
+    }
+
     /// Every regular file under `root`, with paths relative to it. Used by folder sync.
-    static func listFilesRecursive(serial: String, root: String) async throws -> [String: Int64] {
+    static func listFilesRecursive(serial: String, root: String) async throws -> [String: FileStamp] {
+        // The marker proves the listing ran to the end. Without it, a dropped connection would look like
+        // an empty folder, and sync would copy everything again. (find itself may exit non-zero just
+        // because one subfolder is private, so its own status isn't used.)
+        let done = "__CABLEHOP_DONE__"
         let r = try await run(["-s", serial, "shell",
-                               "find \(quote(root + "/")) -type f -exec stat -c '%s|%n' {} + 2>/dev/null"],
+                               "find \(quote(root + "/")) -type f -exec stat -c '%s|%Y|%n' {} + 2>/dev/null; echo \(done)"],
                               timeout: 600)
-        var result: [String: Int64] = [:]
+        guard r.code == 0, r.out.split(whereSeparator: \.isNewline).last.map(String.init) == done else {
+            throw ADBError.failed(r.err.isEmpty ? "Couldn't read the folder on the phone. Check that it's still connected." : r.combined)
+        }
+        var result: [String: FileStamp] = [:]
         let prefix = RemotePath.normalize(root + "/")
-        for line in r.out.split(separator: "\n") {
-            let parts = line.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2, let size = Int64(parts[0]) else { continue }
-            let full = RemotePath.normalize(String(parts[1]))
+        for line in r.out.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3, let size = Int64(parts[0]), let mtime = TimeInterval(parts[1]) else { continue }
+            let full = RemotePath.normalize(String(parts[2]))
             guard full.hasPrefix(prefix), RemotePath.isSafe(full) else { continue }
-            result[String(full.dropFirst(prefix.count))] = size
+            result[String(full.dropFirst(prefix.count))] = FileStamp(size: size, modified: mtime)
         }
         return result
     }
@@ -242,6 +302,7 @@ enum ADB {
             try? FileManager.default.removeItem(at: base)
             throw ADBError.failed(r.combined)
         }
+        LocalFiles.sanitizeNames(under: dest)
         Quarantine.mark(dest)
         return dest
     }
@@ -255,8 +316,10 @@ enum ADB {
         echo "AV=$(getprop ro.build.version.release)"; \
         echo "SDK=$(getprop ro.build.version.sdk)"; \
         echo "BL=$(dumpsys battery 2>/dev/null | grep -m1 ' level:' | tr -dc 0-9)"; \
-        echo "IP=$(ip -f inet addr show wlan0 2>/dev/null | grep -o 'inet [0-9.]*' | head -n1 | cut -d' ' -f2)"; \
-        echo "DF=$(df -k /sdcard 2>/dev/null | tail -n 1)"
+        IP=$(ip -f inet addr show wlan0 2>/dev/null | grep -o 'inet [0-9.]*' | head -n1 | cut -d' ' -f2); \
+        [ -n "$IP" ] || IP=$(ip -o -f inet addr show 2>/dev/null | grep -E ' (wlan|eth)[0-9]+ ' | grep -o 'inet [0-9.]*' | head -n1 | cut -d' ' -f2); \
+        echo "IP=$IP"; \
+        echo "DF=$( (df -Pk /sdcard 2>/dev/null || df -k /sdcard 2>/dev/null) | tail -n 1)"
         """#
         let out = try await shell(serial, command)
         var info = DeviceInfo()
@@ -272,15 +335,23 @@ enum ADB {
             case "BL": info.battery = Int(value)
             case "IP": info.wifiIP = value.isEmpty ? nil : value
             case "DF":
-                let cols = value.split(whereSeparator: \.isWhitespace)
-                if cols.count >= 4, let total = Int64(cols[1]), let free = Int64(cols[3]) {
-                    info.storageTotal = total * 1024
-                    info.storageFree = free * 1024
+                if let space = parseDiskFree(value) {
+                    info.storageTotal = space.total
+                    info.storageFree = space.free
                 }
             default: break
             }
         }
         return info
+    }
+
+    /// Bytes from a `df -k` data line, counting columns from the end: a long device name can be
+    /// wrapped onto its own line, which leaves the last line one column short.
+    static func parseDiskFree(_ line: String) -> (total: Int64, free: Int64)? {
+        let cols = line.split(whereSeparator: \.isWhitespace)
+        guard cols.count >= 5, cols[cols.count - 2].hasSuffix("%"),
+              let total = Int64(cols[cols.count - 5]), let free = Int64(cols[cols.count - 3]) else { return nil }
+        return (total * 1024, free * 1024)
     }
 
     // MARK: Wireless
@@ -296,8 +367,6 @@ enum ADB {
 }
 
 /// Hands data back from a reader thread (ordered by a DispatchGroup wait).
-private final class DataBox: @unchecked Sendable { var data = Data() }
-
 /// A Process plus thread-safe bookkeeping for killing it from another thread.
 private final class ProcessJob: @unchecked Sendable {
     enum KillReason { case cancelled, timedOut }

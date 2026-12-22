@@ -2,6 +2,7 @@ import SwiftUI
 
 struct WelcomeView: View {
     @Binding var showPairing: Bool
+    @Environment(DeviceManager.self) private var dm
 
     var body: some View {
         VStack(spacing: 24) {
@@ -23,7 +24,7 @@ struct WelcomeView: View {
                     "Replug and tap Allow: adds search, sync, Wi-Fi and more",
                 ])
             }
-            if ADB.path == nil {
+            if dm.adbMissing {
                 Text("USB debugging features also need Google's free adb tool: `brew install android-platform-tools`")
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
@@ -33,7 +34,7 @@ struct WelcomeView: View {
             .controlSize(.extraLarge)
             .glassButton()
             .help("Connect over Wi-Fi. Needs Wireless debugging (Android 11+) and adb")
-            .disabled(ADB.path == nil)
+            .disabled(dm.adbMissing)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

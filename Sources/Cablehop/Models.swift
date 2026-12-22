@@ -65,9 +65,20 @@ struct MDNSService: Hashable {
     let type: String
     let address: String
 
-    var host: String { address.split(separator: ":").dropLast().joined(separator: ":") }
+    var host: String { Self.host(of: address) }
+
+    /// Everything before the last ":" (the port), which keeps IPv6 addresses whole.
+    static func host(of address: String) -> String {
+        address.lastIndex(of: ":").map { String(address[..<$0]) } ?? ""
+    }
     var isPairing: Bool { type.contains("pairing") }
     var isConnect: Bool { type.contains("tls-connect") || type.hasPrefix("_adb._tcp") }
+}
+
+/// What folder sync compares: size, and modification time in seconds since 1970.
+struct FileStamp: Equatable {
+    let size: Int64
+    let modified: TimeInterval
 }
 
 struct RemoteFile: Identifiable, Hashable {
@@ -152,7 +163,23 @@ enum RemotePath {
 
     /// Paths it would be catastrophic to delete by accident.
     static let protected: Set<String> = ["/", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0",
-                                         "/sdcard/DCIM", "/sdcard/Android", "/data", "/system"]
+                                         "/sdcard/DCIM", "/sdcard/Android", "/storage/emulated/0/DCIM",
+                                         "/storage/emulated/0/Android", "/storage/self/primary", "/data", "/system"]
+
+    /// Whether `path` is one of the `protected` folders, under any of its names or letter cases.
+    static func isProtected(_ path: String) -> Bool {
+        var p = normalize(path).lowercased()
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        for alias in ["/storage/emulated/0", "/storage/self/primary"] where isWithin(p, alias) {
+            p = "/sdcard" + p.dropFirst(alias.count)
+        }
+        return protected.contains { $0.lowercased() == p }
+    }
+
+    /// Internal storage and SD cards ignore letter case.
+    static func isCaseInsensitive(_ path: String) -> Bool {
+        isWithin(path, "/sdcard") || isWithin(path, "/storage")
+    }
 
     static func isWithin(_ path: String, _ dir: String) -> Bool {
         path == dir || path.hasPrefix(dir == "/" ? "/" : dir + "/")

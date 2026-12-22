@@ -145,6 +145,32 @@ struct ContentView: View {
         } message: { _ in
             Text("Unmounting stops them. Half-copied files on your Mac are removed, and files being sent to the phone may be left incomplete there.")
         }
+        // Here rather than in the file browser, because the sidebar can upload to any phone.
+        .confirmationDialog(conflictTitle,
+                            isPresented: .init(get: { transfers.pendingUpload != nil }, set: { if !$0 { transfers.pendingUpload = nil } }),
+                            presenting: transfers.pendingUpload) { pending in
+            Button("Replace") { transfers.push(pending.urls, serial: pending.serial, to: pending.dir) }
+            let fresh = pending.urls.filter { !pending.conflicts.contains($0.lastPathComponent) }
+            if !fresh.isEmpty {
+                Button("Skip Existing") { transfers.push(fresh, serial: pending.serial, to: pending.dir) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Replacing overwrites the copies on your phone. Folders are merged.")
+        }
+        .alert("Couldn't upload",
+               isPresented: .init(get: { transfers.uploadError != nil }, set: { if !$0 { transfers.uploadError = nil } })) {
+            Button("OK") {}
+        } message: {
+            Text(transfers.uploadError ?? "")
+        }
+    }
+
+    private var conflictTitle: String {
+        guard let conflicts = transfers.pendingUpload?.conflicts, let first = conflicts.first else { return "" }
+        return conflicts.count == 1
+            ? "“\(first)” already exists on your phone"
+            : "\(conflicts.count) items already exist on your phone"
     }
 
     private var unmountTitle: String {

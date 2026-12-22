@@ -92,19 +92,23 @@ final class LogStore: @unchecked Sendable {
                 self.repeats += 1
                 return
             }
-            if self.repeats > 0 {
-                let note = "\(Self.timestamp.string(from: now)) [INFO] [app] (previous message repeated \(self.repeats) more time\(self.repeats == 1 ? "" : "s"))\n"
-                self.write(Data(note.utf8))
-                self.repeats = 0
-            }
+            self.writeRepeats(at: now)
             self.lastMessage = key
             let line = "\(Self.timestamp.string(from: now)) [\(level.rawValue)] [\(category.rawValue)] \(message)\n"
             self.write(Data(line.utf8))
         }
     }
 
+    /// Writes the count of collapsed repeats, if any. Only call on `queue`.
+    private func writeRepeats(at date: Date) {
+        guard repeats > 0 else { return }
+        let note = "\(Self.timestamp.string(from: date)) [INFO] [app] (previous message repeated \(repeats) more time\(repeats == 1 ? "" : "s"))\n"
+        write(Data(note.utf8))
+        repeats = 0
+    }
+
     /// Waits until everything logged so far is on disk.
-    func flush() { queue.sync {} }
+    func flush() { queue.sync { writeRepeats(at: Date()) } }
 
     private func write(_ data: Data) {
         if handle == nil { openFile() }

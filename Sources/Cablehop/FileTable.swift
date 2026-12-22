@@ -124,13 +124,20 @@ final class PhoneFilePromises: NSObject, NSFilePromiseProviderDelegate, @uncheck
         let outcome = ErrorBox()
         Task { @MainActor in
             let tracker = TransferManager.current?.beginExternal(serial: payload.serial, file: payload.file, destination: url)
-            do {
-                try await PhoneFiles.download(serial: payload.serial, file: payload.file, to: url) { fraction in
+            let token = tracker?.cancelToken ?? CancelToken()
+            let work = Task {
+                try await PhoneFiles.download(serial: payload.serial, file: payload.file, to: url, cancel: token) { fraction in
                     Task { @MainActor in tracker?.updateProgress(fraction) }
                 }
+            }
+            tracker?.stopExternal = { work.cancel() }  // adb stops with its task, file transfer with the token
+            do {
+                try await work.value
+                if token.isCancelled { throw CancellationError() }
                 Quarantine.mark(url)
                 TransferManager.current?.endExternal(tracker, error: nil)
             } catch {
+                if tracker?.ownsDestination == true { try? FileManager.default.removeItem(at: url) }
                 outcome.error = error
                 TransferManager.current?.endExternal(tracker, error: error)
             }

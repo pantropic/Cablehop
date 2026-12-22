@@ -4,7 +4,7 @@ import Observation
 
 /// Where Cablehop lives online.
 enum AppInfo {
-    static let repository = "negasonicteenagewarperson/Cablehop"
+    static let repository = "pantropic/Cablehop"
     static let repositoryURL = URL(string: "https://github.com/\(repository)")!
     static let issuesURL = URL(string: "https://github.com/\(repository)/issues")!
     static let newIssueURL = URL(string: "https://github.com/\(repository)/issues/new/choose")!
@@ -102,6 +102,8 @@ final class Updater {
     var isPresented = false
 
     private let defaults = UserDefaults.standard
+    /// Bumped when a check is started or cancelled by the person, so an older one stays quiet.
+    private var checkID = 0
     static let autoCheckKey = "autoCheckForUpdates"
     private static let lastCheckKey = "lastUpdateCheck"
     private static let skippedKey = "skippedUpdateVersion"
@@ -133,12 +135,14 @@ final class Updater {
     func check(userInitiated: Bool) async {
         if case .downloading = phase { isPresented = true; return }
         if case .installing = phase { isPresented = true; return }
-        if userInitiated { phase = .checking; isPresented = true }
+        if userInitiated { checkID += 1; phase = .checking; isPresented = true }
+        let id = checkID
         Log.info("Checking for updates (current \(AppInfo.version))", .update)
         do {
             var request = URLRequest(url: AppInfo.latestReleaseAPI)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             let (data, response) = try await session.data(for: request)
+            guard id == checkID else { return }
             guard let http = response as? HTTPURLResponse else { throw UpdateError("No response from GitHub.") }
             guard http.statusCode == 200 else {
                 throw UpdateError(http.statusCode == 403 || http.statusCode == 429
@@ -162,6 +166,7 @@ final class Updater {
             isPresented = true
         } catch {
             Log.warning("Update check failed: \(error.localizedDescription)", .update)
+            guard id == checkID else { return }
             if userInitiated { phase = .failed(Self.message(for: error)) }
         }
     }
@@ -176,6 +181,7 @@ final class Updater {
     func dismiss() {
         if case .available(let release) = phase { Log.info("Update \(release.tagName) postponed", .update) }
         isPresented = false
+        if case .checking = phase { checkID += 1 }
         if case .downloading = phase { return }
         if case .installing = phase { return }
         phase = .idle
@@ -216,7 +222,8 @@ final class Updater {
             }
             Log.info("Release signature verified", .update)
             let dmg = try await download(dmgAsset, to: work) { [weak self] fraction in
-                self?.phase = .downloading(release, progress: fraction)
+                // A late progress report must not undo "installing".
+                if case .downloading = self?.phase { self?.phase = .downloading(release, progress: fraction) }
             }
             phase = .installing(release)
 
@@ -265,6 +272,14 @@ final class Updater {
                 phase = .failed("Cablehop can't update itself from where it's running. The new version has been saved to your Downloads folder and opened: drag Cablehop onto Applications to finish.")
                 return
             }
+            // A copy may have been started while the download ran with the window hidden.
+            if let transfers = TransferManager.current, transfers.activeCount > 0 {
+                try? FileManager.default.removeItem(at: staging)
+                Log.warning("Update postponed: transfers in progress", .update)
+                phase = .failed("Finish or cancel the transfers in progress, then install the update.")
+                isPresented = true
+                return
+            }
             do {
                 _ = try FileManager.default.replaceItemAt(current, withItemAt: staging)
             } catch {
@@ -282,35 +297,34 @@ final class Updater {
 
     // MARK: Steps
 
-    private func download(_ asset: Release.Asset, to folder: URL, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+    private func download(_ asset: Release.Asset, to folder: URL, progress: @escaping @MainActor @Sendable (Double) -> Void) async throws -> URL {
         guard asset.browserDownloadURL.absoluteString.hasPrefix(AppInfo.downloadPrefix) else {
             throw UpdateError("Refusing to download from an unexpected address.")
         }
-        let (bytes, response) = try await session.bytes(from: asset.browserDownloadURL)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url?.scheme == "https" else {
-            throw UpdateError("The download failed.")
-        }
+        let limit: Int64 = 512 * 1024 * 1024
+        guard asset.size <= limit else { throw UpdateError("The download is far larger than expected.") }
         let destination = folder.appendingPathComponent(asset.name)
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let file = try FileHandle(forWritingTo: destination)
-        defer { try? file.close() }
-        let total = max(asset.size, 1)
-        var buffer = Data()
-        buffer.reserveCapacity(256 * 1024)
-        var written = 0
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 256 * 1024 {
-                try file.write(contentsOf: buffer)
-                written += buffer.count
-                buffer.removeAll(keepingCapacity: true)
-                progress(Double(written) / Double(total))
+        let total = Int64(max(asset.size, 1))
+        var observation: NSKeyValueObservation?
+        defer { observation?.invalidate() }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let task = session.downloadTask(with: asset.browserDownloadURL) { @Sendable temp, response, error in
+                // The temporary file is deleted as soon as this returns, so move it here.
+                cont.resume(with: Result {
+                    if let error { throw error }
+                    guard let temp, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                          http.url?.scheme == "https" else { throw UpdateError("The download failed.") }
+                    try FileManager.default.moveItem(at: temp, to: destination)
+                })
             }
-            if written + buffer.count > 512 * 1024 * 1024 { throw UpdateError("The download is far larger than expected.") }
+            observation = task.observe(\.countOfBytesReceived) { task, _ in
+                let received = task.countOfBytesReceived
+                if received > limit { task.cancel() }
+                Task { @MainActor in progress(min(Double(received) / Double(total), 1)) }
+            }
+            task.resume()
         }
-        try file.write(contentsOf: buffer)
-        written += buffer.count
-        guard written == asset.size else { throw UpdateError("The download was incomplete.") }
+        guard LocalFiles.size(of: destination) == Int64(asset.size) else { throw UpdateError("The download was incomplete.") }
         progress(1)
         return destination
     }

@@ -46,13 +46,16 @@ struct SidebarView: View {
                         .tag(Item.device(device.serial))
                         .contextMenu { deviceMenu(device) }
                         .dropDestination(for: URL.self) { urls, _ in
-                            guard device.state == .device else { return false }
+                            let urls = urls.filter(\.isFileURL)
+                            guard device.state == .device, !urls.isEmpty else { return false }
                             // APKs get installed; anything else lands in the phone's Download folder.
                             let installable = device.hasFullAccess
                             let apks = installable ? urls.filter { $0.pathExtension.lowercased() == "apk" } : []
                             let others = urls.filter { !apks.contains($0) }
                             if !apks.isEmpty { transfers.install(apks, serial: device.serial) }
-                            if !others.isEmpty { transfers.push(others, serial: device.serial, to: "/sdcard/Download") }
+                            if !others.isEmpty {
+                                transfers.upload(others, to: "/sdcard/Download", browser: dm.browser(for: device.serial))
+                            }
                             return true
                         }
                         .help("Drop files here to send them to Downloads, or .apk files to install")
@@ -68,7 +71,8 @@ struct SidebarView: View {
                         Label(location.name, systemImage: location.icon)
                             .tag(Item.location(location.path))
                             .dropDestination(for: URL.self) { urls, _ in
-                                transfers.push(urls, serial: device.serial, to: location.path)
+                                guard location.path != "/" else { return false }  // nothing can be added there
+                                transfers.upload(urls, to: location.path, browser: dm.browser(for: device.serial))
                                 return true
                             }
                     }
@@ -89,7 +93,7 @@ struct SidebarView: View {
                 .controlSize(.large)
                 .glassButton()
                 .help("Connect to a phone over Wi-Fi (⌘K). Needs Wireless debugging.")
-                .disabled(ADB.path == nil)
+                .disabled(dm.adbMissing)
             }
             .padding(12)
         }
@@ -195,7 +199,8 @@ struct StorageGauge: View {
     let info: DeviceInfo
 
     var body: some View {
-        let used = info.storageTotal - info.storageFree
+        // Some phones report more free space than total.
+        let used = min(max(info.storageTotal - info.storageFree, 0), max(info.storageTotal, 0))
         VStack(alignment: .leading, spacing: 4) {
             ProgressView(value: Double(used), total: Double(max(info.storageTotal, 1)))
                 .tint(Double(info.storageFree) / Double(max(info.storageTotal, 1)) < 0.1 ? .red : .accentColor)

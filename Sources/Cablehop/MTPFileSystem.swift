@@ -91,8 +91,13 @@ final class MTPFileSystem: @unchecked Sendable {
 
     // MARK: Paths
 
-    private func rootPath(index: Int, storage: MTPStorage) -> String {
-        index == 0 ? "/sdcard" : "/storage/" + storage.description.replacingOccurrences(of: "/", with: "-")
+    /// "/sdcard" for the first storage, then "/storage/<name>". Volumes with the same or no name are
+    /// numbered so each one can be reached.
+    static func rootPaths(_ storages: [MTPStorage]) -> [String] {
+        var used = Set<String>()
+        return storages.enumerated().map { index, storage in
+            index == 0 ? "/sdcard" : "/storage/" + LocalFiles.unusedName(RemotePath.safeLocalName(storage.description), in: &used)
+        }
     }
 
     /// Walks a path down from its storage root. Returns nil for "/" (the list of storages).
@@ -108,7 +113,7 @@ final class MTPFileSystem: @unchecked Sendable {
         } else if path.hasPrefix("/storage/") {
             let parts = path.split(separator: "/")
             guard parts.count >= 2,
-                  let index = all.indices.first(where: { rootPath(index: $0, storage: all[$0]) == "/storage/\(parts[1])" })
+                  let index = Self.rootPaths(all).firstIndex(of: "/storage/\(parts[1])")
             else { throw MTPError.response(0x2009) }
             location = Location(storage: all[index].id, handle: Self.root)
             rest = Array(parts.dropFirst(2))
@@ -195,8 +200,9 @@ final class MTPFileSystem: @unchecked Sendable {
 
     private func listImpl(_ path: String) throws -> [RemoteFile] {
         guard let location = try resolve(path) else {
-            return storages.enumerated().map { index, storage in
-                RemoteFile(path: rootPath(index: index, storage: storage), name: storage.description,
+            let all = storages
+            return zip(all, Self.rootPaths(all)).map { storage, root in
+                RemoteFile(path: root, name: root == "/sdcard" ? storage.description : (root as NSString).lastPathComponent,
                            isDirectory: true, size: 0, modified: .distantPast)
             }
         }
@@ -262,8 +268,10 @@ final class MTPFileSystem: @unchecked Sendable {
         if cancel.isCancelled { throw MTPError.cancelled }
         if object.isFolder {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            var used = Set<String>()  // so names that clean up to the same thing don't overwrite each other
             for child in try children(of: Location(storage: object.storage, handle: object.handle), refresh: true) {
-                try download(child, to: url.appendingPathComponent(RemotePath.safeLocalName(child.name)), cancel: cancel, advance: advance)
+                let name = LocalFiles.unusedName(RemotePath.safeLocalName(child.name), in: &used)
+                try download(child, to: url.appendingPathComponent(name), cancel: cancel, advance: advance)
             }
             return
         }
@@ -295,15 +303,19 @@ final class MTPFileSystem: @unchecked Sendable {
         if cancel.isCancelled { throw MTPError.cancelled }
         // MTP names are capped at 254 UTF-16 characters; refuse rather than silently cut the name short.
         guard name.utf16.count <= 254 else { throw ADBError.failed("“\(name.prefix(40))…” has a name too long for the phone.") }
-        let existing = try children(of: location, refresh: true).first { $0.name.lowercased() == name.lowercased() }
+        let siblings = try children(of: location, refresh: true)
+        let existing = siblings.first { $0.name.lowercased() == name.lowercased() }
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        // Deleting a folder takes everything in it, so a file never replaces a folder, or the reverse.
+        if let existing, existing.isFolder != isDir.boolValue {
+            throw ADBError.failed("“\(name)” is already a \(existing.isFolder ? "folder" : "file") on the phone. Rename or delete it first.")
+        }
         if isDir.boolValue {
             let folder: UInt32
-            if let existing, existing.isFolder {
+            if let existing {
                 folder = existing.handle
             } else {
-                if let existing { try conn.delete(existing.handle) }
                 folder = try conn.sendObjectInfo(storage: location.storage, parent: location.handle, name: name, isFolder: true, size: 0)
                 invalidate(location)
             }
@@ -315,14 +327,44 @@ final class MTPFileSystem: @unchecked Sendable {
             }
             return
         }
-        if let existing { try conn.delete(existing.handle) }  // MTP can't overwrite in place
         var reported: UInt64 = 0
-        let watcher = CancelWatcher(token: cancel, conn: conn)
-        defer { watcher.stop() }
-        _ = try conn.upload(from: url, storage: location.storage, parent: location.handle, name: name) { sent in
-            if sent > reported { advance(sent - reported); reported = sent }
+        func send(as target: String) throws -> UInt32 {
+            defer { invalidate(location) }
+            return try conn.upload(from: url, storage: location.storage, parent: location.handle, name: target,
+                                   isCancelled: { cancel.isCancelled }) { sent in
+                if sent > reported { advance(sent - reported); reported = sent }
+            }
+        }
+        guard let existing else {
+            _ = try send(as: name)
+            return
+        }
+        // MTP can't overwrite in place. Copy under a temporary name first, so the old file survives a
+        // cancelled or failed copy.
+        guard conn.supportedOps.contains(0x9804) else {  // can't rename, so there's no other way
+            try conn.delete(existing.handle)
+            _ = try send(as: name)
+            return
+        }
+        let temporary = Self.temporaryName(for: name)
+        if let stale = siblings.first(where: { !$0.isFolder && $0.name.lowercased() == temporary.lowercased() }) {
+            try conn.delete(stale.handle)
+        }
+        let handle = try send(as: temporary)
+        try conn.delete(existing.handle)
+        do {
+            try conn.rename(handle, to: name)
+        } catch {
+            throw ADBError.failed("“\(name)” was copied but couldn't be renamed. It's on the phone as “\(temporary)”.")
         }
         invalidate(location)
+    }
+
+    static func temporaryName(for name: String) -> String {
+        let suffix = ".cablehop-part"
+        var base = name
+        while base.utf16.count + suffix.utf16.count > 254 { base.removeLast() }
+        return base + suffix
     }
 
     private func makeFolders(_ path: String) throws -> Location {
@@ -361,23 +403,6 @@ final class MTPFileSystem: @unchecked Sendable {
     }
 }
 
-/// While an upload (which holds the USB connection for the whole file) runs, forwards a cancel
-/// request from the transfer list to the connection.
-private final class CancelWatcher: @unchecked Sendable {
-    private let timer: DispatchSourceTimer
-
-    init(token: CancelToken, conn: MTPConnection) {
-        timer = DispatchSource.makeTimerSource(queue: .global())
-        timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
-        timer.setEventHandler {
-            if token.isCancelled { conn.requestCancel() }  // keep re-sending until the upload stops
-        }
-        timer.resume()
-    }
-
-    func stop() { timer.cancel() }
-}
-
 /// One entry point for things that work the same over adb and file-transfer mode.
 enum PhoneFiles {
     /// Copies a phone file into a temporary folder on the Mac (for opening, Quick Look and drag-out).
@@ -393,18 +418,19 @@ enum PhoneFiles {
 
 extension PhoneFiles {
     /// Copies a phone file or folder to an exact Mac location (used when dragging into Finder).
-    static func download(serial: String, file: RemoteFile, to url: URL,
+    static func download(serial: String, file: RemoteFile, to url: URL, cancel: CancelToken,
                          progress: @escaping @Sendable (Double) -> Void) async throws {
         if let fs = Phones.mtp(serial) {
             let path = file.path
             try await onBackground {
                 let total = max(1, (try? fs.size(of: path)) ?? UInt64(max(file.size, 1)))
-                try fs.download(path, to: url, cancel: CancelToken()) { done in progress(Double(done) / Double(total)) }
+                try fs.download(path, to: url, cancel: cancel) { done in progress(Double(done) / Double(total)) }
             }
             return
         }
         let r = try await ADB.run(["-s", serial, "pull", "-a", file.path, url.path], timeout: nil)
         guard r.code == 0 else { throw ADBError.failed(TransferOutput.error(r.combined)) }
+        LocalFiles.sanitizeNames(under: url)
         progress(1)
     }
 }

@@ -303,10 +303,10 @@ struct TransferRow: View {
     @ViewBuilder
     private var actionButton: some View {
         switch transfer.state {
-        case .queued where !transfer.isExternal, .running where !transfer.isExternal:
+        case .queued, .running:
             Button { transfers.cancel(transfer) } label: { Image(systemName: "xmark.circle.fill") }
                 .buttonStyle(.plain).foregroundStyle(.secondary).help("Cancel")
-        case .done where transfer.direction == .pull:
+        case .done where transfer.direction == .pull && FileManager.default.fileExists(atPath: transfer.destination):
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: transfer.destination)])
             } label: { Image(systemName: "magnifyingglass.circle.fill") }

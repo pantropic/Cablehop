@@ -9,7 +9,7 @@ final class DeviceManager {
     var devices: [Device] = []
     var info: [String: DeviceInfo] = [:]
     var selectedSerial: String?
-    let adbMissing = ADB.path == nil
+    private(set) var adbMissing = ADB.path == nil
 
     @ObservationIgnored private var browsers: [String: FileBrowserModel] = [:]
     @ObservationIgnored private var infoFetchedAt: [String: Date] = [:]
@@ -47,6 +47,8 @@ final class DeviceManager {
     /// Why a file-transfer phone couldn't be opened (e.g. another app has it), by device serial.
     var mtpErrors: [String: String] = [:]
     @ObservationIgnored private var mtpOpening: Set<String> = []
+    /// The USB connection each phone is on now, to spot an `open` that outlived its connection.
+    @ObservationIgnored private var mtpCurrentConnection: [String: UInt64] = [:]
     @ObservationIgnored private var mtpRetryAt: [String: Date] = [:]
     @ObservationIgnored private var mtpCheckingLock: Set<String> = []
     /// When each phone last had its USB connection reset, so a phone that stays unresponsive isn't reset in a loop.
@@ -92,6 +94,8 @@ final class DeviceManager {
     }
 
     func refresh() async {
+        let missing = ADB.path == nil  // adb may have been installed since launch
+        if missing != adbMissing { adbMissing = missing }
         // File-transfer phones are found through IOKit in milliseconds, while adb can take seconds (especially
         // while its server starts). So show what USB has right away, using adb's last answer, then ask adb.
         publish(adbDevices + refreshMTP(adbDevices: adbDevices))
@@ -202,6 +206,7 @@ final class DeviceManager {
         for candidate in candidates {
             let serial = "mtp:" + candidate.key
             present.insert(serial)
+            mtpCurrentConnection[serial] = candidate.registryID
             if mtpSeenAt[serial] == nil { mtpSeenAt[serial] = Date() }
             if !candidate.usbSerial.isEmpty,
                adbDevices.contains(where: { $0.serial == candidate.usbSerial && $0.state == .device }) {
@@ -243,6 +248,7 @@ final class DeviceManager {
         for serial in Phones.serials where !present.contains(serial) { Phones.close(serial) }
         for serial in Array(mtpErrors.keys) where !present.contains(serial) { mtpErrors[serial] = nil }
         for serial in Array(mtpSeenAt.keys) where !present.contains(serial) { mtpSeenAt[serial] = nil }
+        for serial in Array(mtpCurrentConnection.keys) where !present.contains(serial) { mtpCurrentConnection[serial] = nil }
         return result
     }
 
@@ -251,6 +257,7 @@ final class DeviceManager {
         IOObjectRetain(candidate.service)
         let service = candidate.service, usbSerial = candidate.usbSerial, vendor = candidate.vendorID, key = candidate.key
         let started = Date()
+        let connection = candidate.registryID
         Task {
             let result: Result<MTPFileSystem, Error>
             do {
@@ -268,7 +275,16 @@ final class DeviceManager {
             mtpOpening.remove(serial)
             let opening = String(format: "%.1fs", Date().timeIntervalSince(started))
             let sincePlugIn = mtpSeenAt[serial].map { String(format: "%.1fs", Date().timeIntervalSince($0)) } ?? "?"
+            // The phone was replugged or removed while this was opening: what happened says nothing about
+            // the connection there is now, so don't record an error or reset it.
+            if mtpCurrentConnection[serial] != connection {
+                if case .success(let fs) = result { DispatchQueue.global().async { fs.conn.abandon() } }
+                await refresh()
+                return
+            }
             switch result {
+            case .success(let fs) where unmounting.contains(serial) || unmounted.contains(serial):
+                DispatchQueue.global().async { fs.conn.close() }  // unmounted while it was still opening
             case .success(let fs):
                 Phones.register(serial, fs)
                 mtpErrors[serial] = nil
@@ -397,7 +413,9 @@ final class DeviceManager {
     func connect(_ address: String) async throws {
         let r = try await ADB.run(["connect", address])
         let text = r.combined
-        guard text.hasPrefix("connected to") || text.contains("already connected") else {
+        // adb may print "* daemon started" first, so look beyond the start of the output.
+        guard text.split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix("connected to") })
+                || text.contains("already connected") else {
             Log.warning("Wi-Fi connection failed: \(text.prefix(200))", .wireless)
             throw ADBError.failed(text.isEmpty ? "Couldn't connect to \(address)." : text)
         }

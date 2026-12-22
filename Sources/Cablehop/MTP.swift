@@ -11,6 +11,7 @@ enum MTPError: LocalizedError {
     case response(UInt16)
     case protocolError(String)
     case cancelled
+    case fileChanged
     case locked
     /// The phone accepts no commands at all (locked with file transfer paused, or a stuck session).
     case unresponsive
@@ -22,6 +23,7 @@ enum MTPError: LocalizedError {
         case .response(let code): return MTPError.describe(code)
         case .protocolError(let why): return "The phone sent an unexpected reply (\(why)). Try unplugging and reconnecting it."
         case .cancelled: return "Cancelled"
+        case .fileChanged: return "The file changed while it was being copied. Try again."
         case .locked: return "Unlock your phone to see its files."
         case .unresponsive: return "The phone isn't responding. Unlock it, and make sure “File transfer” is selected in its USB notification."
         }
@@ -31,6 +33,7 @@ enum MTPError: LocalizedError {
     var isLinkFailure: Bool {
         switch self {
         case .openFailed, .protocolError: return true
+        case .response(let code): return code == 0x2003  // SessionNotOpen: reopening the session fixes it
         default: return false
         }
     }
@@ -84,9 +87,10 @@ final class MTPConnection: @unchecked Sendable {
     private let chunk = 1 << 20  // 1 MB, a multiple of every USB max packet size
     private var ioTimeout: TimeInterval = 30
 
-    /// Set from any thread to abort the transfer in progress at the next chunk boundary.
-    private let cancelLock = NSLock()
-    private var cancelRequested = false
+    /// Set once the interface is destroyed; nothing may touch its pipes after that.
+    private let destroyLock = NSLock()
+    private var destroyed = false
+    private var isDestroyed: Bool { destroyLock.withLock { destroyed } }
 
     /// macOS's ID for this exact USB connection. A phone that's replugged (or reconnects by itself) gets a
     /// new one, even though its serial number is the same.
@@ -101,8 +105,16 @@ final class MTPConnection: @unchecked Sendable {
     }
 
     deinit {
-        interface?.destroy()
+        destroyInterface()
         IOObjectRelease(service)
+    }
+
+    private func destroyInterface() {
+        destroyLock.withLock {
+            guard !destroyed else { return }
+            destroyed = true
+            interface?.destroy()
+        }
     }
 
     // MARK: Session
@@ -145,7 +157,7 @@ final class MTPConnection: @unchecked Sendable {
 
     /// Clears stalled pipes and sends the USB Still Image class "Device Reset" request.
     private func resetLink() {
-        guard let interface else { return }
+        guard !isDestroyed, let interface else { return }
         try? bulkIn?.__abort(with: .synchronous)
         try? bulkOut?.__abort(with: .synchronous)
         try? bulkIn?.clearStall()
@@ -186,15 +198,24 @@ final class MTPConnection: @unchecked Sendable {
 
     /// Drops the USB connection immediately without talking to the phone (used when it's stuck).
     func abandon() {
-        interface?.destroy()
+        destroyInterface()  // not on `queue`: that may be stuck waiting on this very connection
+        queue.async { self.forgetPipes() }
     }
 
     func close() {
         queue.sync {
-            _ = try? transactionLocked(0x1003, [], expectData: false, check: false)  // CloseSession
-            interface?.destroy()
-            interface = nil
+            if !isDestroyed {
+                _ = try? transactionLocked(0x1003, [], expectData: false, check: false)  // CloseSession
+            }
+            destroyInterface()
+            forgetPipes()
         }
+    }
+
+    private func forgetPipes() {
+        interface = nil
+        bulkIn = nil
+        bulkOut = nil
     }
 
     static func code(_ error: Error) -> String {
@@ -223,7 +244,8 @@ final class MTPConnection: @unchecked Sendable {
             let pipe = try interface.copyPipe(withAddress: Int(address))
             if address & 0x80 != 0 {
                 bulkIn = pipe
-                maxPacket = Int(UInt16(littleEndian: ep.pointee.wMaxPacketSize) & 0x7FF)
+                let size = Int(UInt16(littleEndian: ep.pointee.wMaxPacketSize) & 0x7FF)
+                if size > 0 { maxPacket = size }
             } else {
                 bulkOut = pipe
             }
@@ -250,21 +272,22 @@ final class MTPConnection: @unchecked Sendable {
         let data: Data
     }
 
-    func requestCancel() { cancelLock.withLock { cancelRequested = true } }
-    private var isCancelRequested: Bool { cancelLock.withLock { cancelRequested } }
-
     /// Runs one MTP transaction on the I/O queue.
     func transaction(_ code: UInt16, _ params: [UInt32], dataOut: Data? = nil, expectData: Bool) throws -> Response {
         try queue.sync { try transactionLocked(code, params, dataOut: dataOut, expectData: expectData) }
     }
 
-    /// Streams a data-in phase (e.g. GetObject) to `sink`, reporting bytes received.
-    func receive(_ code: UInt16, _ params: [UInt32], sink: (Data) throws -> Void, progress: (UInt64) -> Void) throws {
+    /// Streams a data-in phase (e.g. GetObject) to `sink`, reporting bytes received. `isCancelled`
+    /// belongs to this one transaction, so cancelling a transfer can't stop another one.
+    func receive(_ code: UInt16, _ params: [UInt32], isCancelled: () -> Bool = { false },
+                 sink: (Data) throws -> Void, progress: (UInt64) -> Void) throws {
         try queue.sync {
-            cancelLock.withLock { cancelRequested = false }
+            if isCancelled() { throw MTPError.cancelled }
             try sendCommand(code, params)
-            try readData(sink: sink, progress: progress)
-            try readResponse(check: true)
+            // A data phase that turned out to be the response itself leaves nothing more to read.
+            if try readData(isCancelled: isCancelled, sink: sink, progress: progress) == nil {
+                try readResponse(check: true)
+            }
         }
     }
 
@@ -273,9 +296,8 @@ final class MTPConnection: @unchecked Sendable {
     /// Every USB transfer except the last must be an exact multiple of the endpoint's packet size:
     /// the phone reads a short packet as "end of data", so a stray one mid-file makes Android stop
     /// reading after the first chunk (uploads stuck at 0%, then a wedged connection).
-    private func sendLocked(_ code: UInt16, _ params: [UInt32], totalLength: UInt64,
+    private func sendLocked(_ code: UInt16, _ params: [UInt32], totalLength: UInt64, isCancelled: () -> Bool,
                             source: () throws -> Data?, progress: (UInt64) -> Void) throws {
-        cancelLock.withLock { cancelRequested = false }
         try sendCommand(code, params)
         let containerLength = totalLength + 12 > UInt64(UInt32.max) ? UInt32.max : UInt32(totalLength + 12)
         var header = MTPWriter()
@@ -283,14 +305,19 @@ final class MTPConnection: @unchecked Sendable {
         var framer = MTPOutFramer(header: header.data, chunk: chunk)
         var sent: UInt64 = 0
         while true {
-            if isCancelRequested { try cancelTransaction(); throw MTPError.cancelled }
-            guard let next = try source(), !next.isEmpty else { break }
+            if isCancelled() { try cancelTransaction(); throw MTPError.cancelled }
+            let piece: Data?
+            do { piece = try source() } catch { try? cancelTransaction(); throw error }
+            guard let next = piece, !next.isEmpty else { break }
             sent += UInt64(next.count)
+            if sent > totalLength { break }
             for transfer in framer.append(next) {
                 try writeData(transfer)
                 progress(sent - UInt64(framer.buffered))
             }
         }
+        // The phone was told how much is coming; a file that grew or shrank would end up corrupt.
+        if sent != totalLength { try cancelTransaction(); throw MTPError.fileChanged }
         if let last = framer.finish() { try writeData(last) }  // the final, possibly short, transfer
         if (totalLength + 12) % UInt64(maxPacket) == 0 { try write(Data()) }  // zero-length packet ends the phase
         progress(sent)
@@ -313,6 +340,7 @@ final class MTPConnection: @unchecked Sendable {
                 if r.u16() == 3 {
                     let code = r.u16()
                     resetLink()
+                    try? handshake(timeout: 10)  // the reset closed the session; reopen it to clean up
                     throw MTPError.response(code == 0x2001 ? 0x2002 : code)
                 }
             }
@@ -334,7 +362,7 @@ final class MTPConnection: @unchecked Sendable {
         }
         var data = Data()
         if expectData {
-            if let early = try readData(sink: { data.append($0) }, progress: { _ in }) { return early }
+            if let early = try readData(isCancelled: { false }, sink: { data.append($0) }, progress: { _ in }) { return early }
         }
         let r = try readResponse(check: check)
         return Response(code: r.code, params: r.params, data: data)
@@ -350,7 +378,8 @@ final class MTPConnection: @unchecked Sendable {
 
     /// Reads a data phase. Returns a Response if the phone skipped straight to its response.
     @discardableResult
-    private func readData(sink: (Data) throws -> Void, progress: (UInt64) -> Void) throws -> Response? {
+    private func readData(isCancelled: () -> Bool, sink: (Data) throws -> Void,
+                          progress: (UInt64) -> Void) throws -> Response? {
         var first = try read(chunk)
         while first.isEmpty { first = try read(chunk) }  // stray zero-length packet
         guard first.count >= 12 else { throw MTPError.protocolError("short header") }
@@ -364,21 +393,27 @@ final class MTPConnection: @unchecked Sendable {
             return Response(code: code, params: params, data: Data())
         }
         guard type == 2 else { throw MTPError.protocolError("expected data, got type \(type)") }
+        guard length >= 12 else { throw MTPError.protocolError("bad data length") }
         let unknownLength = length == UInt32.max
+        // If the Mac side can't take the data (e.g. disk full), tell the phone to stop sending it.
+        func deliver(_ data: Data) throws {
+            do { try sink(data) } catch { try? cancelTransaction(); throw error }
+        }
         let expected = UInt64(length) - 12
         var received = UInt64(first.count - 12)
-        try sink(first.subdata(in: 12..<first.count))
+        try deliver(first.subdata(in: 12..<first.count))
         progress(received)
         var lastCount = first.count
         while unknownLength ? lastCount == chunk : received < expected {
-            if isCancelRequested { try cancelTransaction(); throw MTPError.cancelled }
+            if isCancelled() { try cancelTransaction(); throw MTPError.cancelled }
             let next = try read(chunk)
             lastCount = next.count
             if next.isEmpty { break }
             received += UInt64(next.count)
-            try sink(next)
+            try deliver(next)
             progress(received)
         }
+        if !unknownLength && received < expected { throw MTPError.protocolError("data ended early") }
         return nil
     }
 
@@ -420,7 +455,7 @@ final class MTPConnection: @unchecked Sendable {
     }
 
     private func write(_ data: Data) throws {
-        guard let bulkOut else { throw MTPError.notFound }
+        guard !isDestroyed, let bulkOut else { throw MTPError.notFound }
         let buffer = NSMutableData(data: data)
         do {
             try bulkOut.__sendIORequest(with: data.isEmpty ? nil : buffer, bytesTransferred: nil, completionTimeout: ioTimeout)
@@ -437,7 +472,7 @@ final class MTPConnection: @unchecked Sendable {
     }
 
     private func read(_ length: Int, timeout: TimeInterval? = nil) throws -> Data {
-        guard let bulkIn else { throw MTPError.notFound }
+        guard !isDestroyed, let bulkIn else { throw MTPError.notFound }
         let size = max(maxPacket, length / maxPacket * maxPacket)
         let buffer = NSMutableData(length: size)!
         var transferred: UInt = 0
@@ -548,11 +583,13 @@ final class MTPConnection: @unchecked Sendable {
         }
     }
 
-    func download(_ handle: UInt32, to url: URL, progress: (UInt64) -> Void) throws {
+    func download(_ handle: UInt32, to url: URL, isCancelled: () -> Bool = { false },
+                  progress: (UInt64) -> Void) throws {
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let file = try FileHandle(forWritingTo: url)
         defer { try? file.close() }
-        try receive(0x1009, [handle], sink: { try file.write(contentsOf: $0) }, progress: progress)
+        try receive(0x1009, [handle], isCancelled: isCancelled, sink: { try file.write(contentsOf: $0) },
+                    progress: progress)
     }
 
     /// Downloads in 16 MB pieces when the phone supports partial reads, so other requests (browsing,
@@ -563,7 +600,7 @@ final class MTPConnection: @unchecked Sendable {
         let op64 = supportedOps.contains(0x95C1), op32 = supportedOps.contains(0x101B)
         guard op64 || (op32 && size < UInt64(UInt32.max)) else {
             if isCancelled() { throw MTPError.cancelled }
-            return try download(handle, to: url, progress: progress)
+            return try download(handle, to: url, isCancelled: isCancelled, progress: progress)
         }
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let file = try FileHandle(forWritingTo: url)
@@ -577,15 +614,9 @@ final class MTPConnection: @unchecked Sendable {
                 ? [handle, UInt32(truncatingIfNeeded: offset), UInt32(truncatingIfNeeded: offset >> 32), want]
                 : [handle, UInt32(offset), want]
             var got: UInt64 = 0
-            do {
-                try receive(op64 ? 0x95C1 : 0x101B, params, sink: { try file.write(contentsOf: $0); got += UInt64($0.count) },
-                            progress: { progress(offset + $0) })
-            } catch MTPError.cancelled where !isCancelled() {
-                // Another transfer's cancel landed on this piece; rewind and retry it.
-                try file.truncate(atOffset: offset)
-                try file.seek(toOffset: offset)
-                continue
-            }
+            try receive(op64 ? 0x95C1 : 0x101B, params, isCancelled: isCancelled,
+                        sink: { try file.write(contentsOf: $0); got += UInt64($0.count) },
+                        progress: { progress(offset + $0) })
             if got == 0 { stalls += 1; if stalls > 2 { throw MTPError.protocolError("no data") } }
             offset += got
         }
@@ -628,16 +659,19 @@ final class MTPConnection: @unchecked Sendable {
         return r.params[2]
     }
 
-    func upload(from url: URL, storage: UInt32, parent: UInt32, name: String, progress: (UInt64) -> Void) throws -> UInt32 {
-        let size = UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    func upload(from url: URL, storage: UInt32, parent: UInt32, name: String, isCancelled: () -> Bool,
+                progress: (UInt64) -> Void) throws -> UInt32 {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
+        // Fails loudly rather than guessing 0 for a file whose size can't be read.
+        let size = try file.seekToEnd()
+        try file.seek(toOffset: 0)
         // SendObject must come straight after SendObjectInfo: any other request in between (a thumbnail,
         // a folder refresh, a second upload) makes Android drop the pending file. So hold the queue for both.
         return try queue.sync {
             let handle = try sendObjectInfoLocked(storage: storage, parent: parent, name: name, isFolder: false, size: size)
             do {
-                try sendLocked(0x100D, [], totalLength: size, source: { try file.read(upToCount: 1 << 20) }, progress: progress)
+                try sendLocked(0x100D, [], totalLength: size, isCancelled: isCancelled, source: { try file.read(upToCount: 1 << 20) }, progress: progress)
             } catch {
                 // Don't leave a half-written file on the phone (Android usually removes it itself).
                 if !((error as? MTPError)?.isLinkFailure ?? false) {
@@ -860,7 +894,8 @@ enum MTPDiscovery {
         defer { IOObjectRelease(iterator) }
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            let serial = property(service, "USB Serial Number") as? String ?? ""
+            let serial = property(service, "USB Serial Number") as? String
+                ?? property(service, "kUSBSerialNumberString") as? String ?? ""
             let location = property(service, "locationID") as? Int ?? 0
             guard (serial.isEmpty ? String(format: "usb-%08x", location) : serial) == candidateKey,
                   let device = try? IOUSBHostDevice(__ioService: service, options: [], queue: nil, interestHandler: nil)

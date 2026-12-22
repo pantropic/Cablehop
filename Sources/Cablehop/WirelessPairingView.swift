@@ -213,7 +213,7 @@ private struct CodePairingPane: View {
         do {
             try await dm.pair(address: target, code: code.trimmingCharacters(in: .whitespaces))
             status = "Paired! Connecting…"
-            try await dm.connectAfterPairing(host: String(target.split(separator: ":").first ?? ""))
+            try await dm.connectAfterPairing(host: MDNSService.host(of: target))
             phase = .done
             status = "Connected"
             try? await Task.sleep(for: .seconds(0.8))
@@ -233,7 +233,7 @@ private struct CablePane: View {
     @State private var phase: PairPhase?
     @State private var status = ""
 
-    private var usbDevices: [Device] { dm.devices.filter { !$0.isWireless && $0.state == .device } }
+    private var usbDevices: [Device] { dm.devices.filter { $0.hasFullAccess && !$0.isWireless && $0.state == .device } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {

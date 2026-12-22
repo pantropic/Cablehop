@@ -17,6 +17,9 @@ final class FileBrowserModel {
     /// Results of a phone-wide search; nil when not searching everywhere.
     private(set) var searchResults: [RemoteFile]?
     private(set) var isSearching = false
+    private(set) var searchError: String?
+    /// Bumped by every navigation, including to the folder already shown.
+    private(set) var navigationCount = 0
     /// Items copied or cut inside the phone, waiting to be pasted.
     private(set) var clipboard: (items: [RemoteFile], cut: Bool)?
     /// The pasteboard changeCount right after our copy, so a later Finder copy wins on paste.
@@ -35,6 +38,7 @@ final class FileBrowserModel {
     func loadIfNeeded() { if !hasLoaded { refresh() } }
 
     func navigate(to newPath: String) {
+        navigationCount += 1
         guard newPath != path else { refresh(); return }
         backStack.append(path)
         forwardStack.removeAll()
@@ -59,6 +63,7 @@ final class FileBrowserModel {
     }
 
     private func setPath(_ newPath: String) {
+        navigationCount += 1
         path = newPath
         canGoBack = !backStack.isEmpty
         canGoForward = !forwardStack.isEmpty
@@ -95,6 +100,21 @@ final class FileBrowserModel {
         return try await ADB.listDirectory(serial: serial, path: dir)
     }
 
+    /// Whether `files` is a complete, current listing of `path`.
+    var isListingCurrent: Bool { hasLoaded && !isLoading && error == nil }
+
+    /// What an upload into `dir` could replace. A folder that doesn't exist yet holds nothing; any other
+    /// failure is thrown, because it says nothing about what's there.
+    func existingFiles(in dir: String) async throws -> [RemoteFile] {
+        do {
+            return try await list(dir)
+        } catch ADBError.noSuchFolder {
+            return []
+        } catch MTPError.response(0x2009) {
+            return []
+        }
+    }
+
     /// Names of the files being uploaded that already exist in the destination folder. Phone storage
     /// ignores letter case, so "Photo.JPG" counts as a match for "photo.jpg".
     nonisolated static func uploadConflicts(_ urls: [URL], existing: [RemoteFile]) -> Set<String> {
@@ -109,12 +129,20 @@ final class FileBrowserModel {
         let query = query.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { clearSearch(); return }
         isSearching = true
+        searchError = nil
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(350))  // debounce typing
             guard !Task.isCancelled else { return }
-            let results = (try? await ADB.search(serial: serial, root: "/sdcard", query: query)) ?? []
+            var results: [RemoteFile] = []
+            var failure: String?
+            do {
+                results = try await ADB.search(serial: serial, root: "/sdcard", query: query)
+            } catch {
+                failure = error.localizedDescription
+            }
             guard !Task.isCancelled else { return }
             searchResults = results
+            searchError = failure
             isSearching = false
         }
     }
@@ -122,6 +150,7 @@ final class FileBrowserModel {
     func clearSearch() {
         searchTask?.cancel()
         searchResults = nil
+        searchError = nil
         isSearching = false
     }
 
@@ -137,38 +166,50 @@ final class FileBrowserModel {
     /// that already exist at the destination are skipped and reported.
     func paste(into dir: String) async throws {
         guard let clipboard else { return }
-        for item in clipboard.items where RemotePath.isWithin(dir, item.path) {
+        // Phone storage ignores letter case, so names are compared that way there.
+        let caseless = RemotePath.isCaseInsensitive(dir)
+        func key(_ text: String) -> String { caseless ? text.lowercased() : text }
+        for item in clipboard.items where RemotePath.isWithin(key(dir), key(item.path)) {
             throw ADBError.failed("Can't paste “\(item.name)” inside itself.")
         }
-        let items = clipboard.items.filter { !(clipboard.cut && $0.parentPath == dir) }
+        let items = clipboard.items.filter { !(clipboard.cut && key($0.parentPath) == key(dir)) }
         guard !items.isEmpty else { return }
 
-        var taken = Set(try await ADB.listDirectory(serial: serial, path: dir).map(\.name))
+        var taken = Set(try await ADB.listDirectory(serial: serial, path: dir).map { key($0.name) })
         var skipped: [String] = []
         var commands: [String] = []
+        var sources: [String] = []
         for item in items {
             var name = item.name
-            if taken.contains(name) {
-                guard !clipboard.cut && item.parentPath == dir else { skipped.append(name); continue }
-                name = Self.copyName(for: name, avoiding: taken)
+            if taken.contains(key(name)) {
+                guard !clipboard.cut && key(item.parentPath) == key(dir) else { skipped.append(name); continue }
+                name = Self.copyName(for: name, isTaken: { taken.contains(key($0)) })
             }
-            taken.insert(name)
+            taken.insert(key(name))
             let source = ADB.quote(item.path), target = ADB.quote(RemotePath.join(dir, name))
             // Re-check on the phone in case something appeared since we listed the folder.
             let op = clipboard.cut ? "mv -- \(source) \(target)" : "cp -R -- \(source) \(target)"
-            commands.append("if [ -e \(target) ]; then echo \(ADB.quote("__SKIP__|" + item.name)); else \(op) || echo \(ADB.quote("__FAIL__|" + item.name)); fi")
+            commands.append("if [ -e \(target) ]; then echo \(ADB.quote("__SKIP__|" + item.name)); elif \(op); then echo \(ADB.quote("__OK__|\(sources.count)")); else echo \(ADB.quote("__FAIL__|" + item.name)); fi")
+            sources.append(item.path)
         }
 
         var failed: [String] = []
+        defer { refresh() }  // some items may have been pasted even if a later batch fails
         for chunk in stride(from: 0, to: commands.count, by: 40).map({ Array(commands[$0..<min($0 + 40, commands.count)]) }) {
             let r = try await ADB.run(["-s", serial, "shell", chunk.joined(separator: "; ")], timeout: 600)
+            var done = Set<String>()
             for line in r.out.split(separator: "\n") {
                 if line.hasPrefix("__SKIP__|") { skipped.append(String(line.dropFirst(9))) }
                 if line.hasPrefix("__FAIL__|") { failed.append(String(line.dropFirst(9))) }
+                if line.hasPrefix("__OK__|"), let i = Int(line.dropFirst(7)), sources.indices.contains(i) { done.insert(sources[i]) }
+            }
+            // Moved items are gone from where they were, so they leave the clipboard straight away.
+            if clipboard.cut && self.clipboard?.cut == true {
+                self.clipboard?.items.removeAll { done.contains($0.path) }
+                if self.clipboard?.items.isEmpty == true { self.clipboard = nil }
             }
         }
         if clipboard.cut { self.clipboard = nil }
-        refresh()
 
         if !failed.isEmpty {
             throw ADBError.failed("Couldn't \(clipboard.cut ? "move" : "copy"): \(failed.joined(separator: ", ")).")
@@ -179,7 +220,7 @@ final class FileBrowserModel {
     }
 
     /// "Photo.jpg" → "Photo copy.jpg", then "Photo copy 2.jpg", …
-    private static func copyName(for name: String, avoiding taken: Set<String>) -> String {
+    private static func copyName(for name: String, isTaken: (String) -> Bool) -> String {
         let ext = (name as NSString).pathExtension
         let base = ext.isEmpty || name.hasPrefix(".") && !name.dropFirst().contains(".")
             ? name : (name as NSString).deletingPathExtension
@@ -187,7 +228,7 @@ final class FileBrowserModel {
         var n = 1
         while true {
             let candidate = base + (n == 1 ? " copy" : " copy \(n)") + suffix
-            if !taken.contains(candidate) { return candidate }
+            if !isTaken(candidate) { return candidate }
             n += 1
         }
     }
@@ -230,7 +271,7 @@ final class FileBrowserModel {
 
     func delete(_ items: [RemoteFile]) async throws {
         guard !items.isEmpty else { return }
-        if let bad = items.first(where: { RemotePath.protected.contains($0.path) || !RemotePath.isSafe($0.path) }) {
+        if let bad = items.first(where: { RemotePath.isProtected($0.path) || !RemotePath.isSafe($0.path) }) {
             throw ADBError.failed("Cablehop won't delete “\(bad.name)” because it's an important system folder.")
         }
         if let fs = Phones.mtp(serial) {

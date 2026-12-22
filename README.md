@@ -10,12 +10,12 @@ A native Mac app that lets you browse your phone like a Finder window and drag f
 over a USB cable or Wi-Fi. Nothing to install on the phone. A free, open-source alternative to
 Google's Android File Transfer, MacDroid and OpenMTP.
 
-[![Download](https://img.shields.io/github/v/release/negasonicteenagewarperson/Cablehop?label=Download&color=34c759)](https://github.com/negasonicteenagewarperson/Cablehop/releases/latest)
+[![Download](https://img.shields.io/github/v/release/pantropic/Cablehop?label=Download&color=34c759)](https://github.com/pantropic/Cablehop/releases/latest)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%20Sonoma%20or%20later-blue)
 ![Apple silicon and Intel](https://img.shields.io/badge/Apple%20silicon%20%2B%20Intel-universal-lightgrey)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**[⬇︎ Download the latest Cablehop (.dmg)](https://github.com/negasonicteenagewarperson/Cablehop/releases/latest)** · [Website](https://negasonicteenagewarperson.github.io/Cablehop/)
+**[⬇︎ Download the latest Cablehop (.dmg)](https://github.com/pantropic/Cablehop/releases/latest)** · [Website](https://pantropic.github.io/Cablehop/)
 
 <br>
 
@@ -103,8 +103,8 @@ You can start with file transfer and switch on the extras later. Cablehop notice
 ### With Homebrew
 
 ```bash
-brew trust --cask negasonicteenagewarperson/tap/cablehop
-brew install --cask negasonicteenagewarperson/tap/cablehop
+brew trust --cask pantropic/tap/cablehop
+brew install --cask pantropic/tap/cablehop
 ```
 
 The first line is Homebrew's one-time confirmation that you trust this cask (Homebrew asks for it with
@@ -113,7 +113,7 @@ app. The first time you open it, see [Gatekeeper](#opening-it-the-first-time-gat
 
 ### From the disk image
 
-1. **Download** `Cablehop-<version>.dmg` from the [latest release](https://github.com/negasonicteenagewarperson/Cablehop/releases/latest).
+1. **Download** `Cablehop-<version>.dmg` from the [latest release](https://github.com/pantropic/Cablehop/releases/latest).
 2. **Open** the downloaded file. A window appears with Cablehop and your Applications folder.
 3. **Drag Cablehop onto Applications.**
 4. **Eject** the Cablehop disk (click ⏏ next to it in Finder's sidebar). You can delete the .dmg.
@@ -308,7 +308,7 @@ Keep a phone folder and a Mac folder up to date, for example backing up your cam
 - **Save Logs…** saves the complete log as a text file, with your Cablehop, macOS and Mac model at the
   top, ready to attach to a bug report.
 - **Report a Problem…** (Help menu or Settings › Help) walks you through it: first save your logs, then
-  open [GitHub Issues](https://github.com/negasonicteenagewarperson/Cablehop/issues/new/choose), choose
+  open [GitHub Issues](https://github.com/pantropic/Cablehop/issues/new/choose), choose
   *Bug report*, describe what happened and drag in the log file.
 
 ### Settings (⌘,)
@@ -428,7 +428,7 @@ them back to replace the phone's version.
 Requires Xcode or the Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
-git clone https://github.com/negasonicteenagewarperson/Cablehop.git
+git clone https://github.com/pantropic/Cablehop.git
 cd Cablehop
 ./Scripts/test.sh        # run the unit tests
 ./Scripts/build-app.sh   # build build/Cablehop.app
@@ -437,7 +437,7 @@ cd Cablehop
 ```
 
 **Homebrew.** After a release is published on GitHub, `./Scripts/update-homebrew-tap.sh` points the cask in
-[negasonicteenagewarperson/homebrew-tap](https://github.com/negasonicteenagewarperson/homebrew-tap) at it:
+[pantropic/homebrew-tap](https://github.com/pantropic/homebrew-tap) at it:
 it checks the published DMG matches the local build, updates the version and checksum, and pushes. It
 expects the tap checked out at `~/Documents/homebrew-tap` (or set `HOMEBREW_TAP_DIR`).
 

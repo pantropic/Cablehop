@@ -4,11 +4,21 @@ import SwiftUI
 /// The Logs window: everything Cablehop has logged on this Mac, newest at the bottom.
 struct LogsView: View {
     @State private var text = ""
+    @State private var shown = ""
+    /// Bumped on each reload, so filtering doesn't have to compare megabytes of text.
+    @State private var version = 0
     @State private var search = ""
     @State private var problemsOnly = false
     @State private var confirmClear = false
 
-    private var shown: String {
+    private struct Filter: Equatable {
+        let version: Int
+        let search: String
+        let problemsOnly: Bool
+    }
+
+    private nonisolated static func filter(_ text: String, search: String, problemsOnly: Bool) -> String {
+        guard !text.isEmpty else { return "No log entries yet." }
         guard problemsOnly || !search.isEmpty else { return text }
         return text.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
             (!problemsOnly || line.contains("[WARN]") || line.contains("[ERROR]"))
@@ -67,12 +77,25 @@ struct LogsView: View {
             Text("If you're about to report a problem, save the logs first.")
         }
         .task { reload() }
+        .task(id: Filter(version: version, search: search, problemsOnly: problemsOnly)) {
+            guard version > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(150))  // wait out fast typing
+            guard !Task.isCancelled else { return }
+            let (source, query, problems) = (text, search, problemsOnly)
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.filter(source, search: query, problemsOnly: problems)
+            }.value
+            if !Task.isCancelled { shown = result }
+        }
     }
 
     private func reload() {
         Task.detached(priority: .userInitiated) {
             let contents = LogStore.shared.contents()
-            await MainActor.run { text = contents.isEmpty ? "No log entries yet." : contents }
+            await MainActor.run {
+                text = contents
+                version += 1
+            }
         }
     }
 }

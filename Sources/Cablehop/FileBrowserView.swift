@@ -16,7 +16,8 @@ struct FileBrowserView: View {
     @State private var isDropTargeted = false
     @State private var quickLookURL: URL?
     @State private var opError: String?
-    @State private var busyMessage: String?
+    /// What's being worked on; several can run at once.
+    @State private var busy: [(id: UUID, message: String)] = []
     @State private var lastAutoRefresh = Date.distantPast
 
     @State private var showNewFolder = false
@@ -24,19 +25,12 @@ struct FileBrowserView: View {
     @State private var renameTarget: RemoteFile?
     @State private var renameText = ""
     @State private var deleteTargets: [RemoteFile] = []
-    @State private var pendingUpload: PendingUpload?
     @State private var showSync = false
     @State private var pendingRevealID: RemoteFile.ID?
     @AppStorage("hideMTPBanner") private var hideMTPBanner = false
 
     /// False in plain file-transfer mode, where only browsing and copying files are available.
     private var full: Bool { device.hasFullAccess }
-
-    private struct PendingUpload {
-        let urls: [URL]
-        let dir: String
-        let conflicts: Set<String>
-    }
 
     private var isGlobalSearch: Bool {
         searchScope == .everywhere && !search.trimmingCharacters(in: .whitespaces).isEmpty
@@ -56,7 +50,7 @@ struct FileBrowserView: View {
             if isGlobalSearch {
                 HStack {
                     Image(systemName: "magnifyingglass")
-                    Text("Searching all of Internal Storage for “\(search)”")
+                    Text("Searching all of your phone's storage for “\(search)”")
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -112,6 +106,13 @@ struct FileBrowserView: View {
             selection.removeAll()
             if !isGlobalSearch { search = "" }
         }
+        .onChange(of: model.navigationCount) {
+            // Going somewhere (sidebar, Back, Up…) leaves the phone-wide search results.
+            if isGlobalSearch {
+                search = ""
+                searchScope = .folder
+            }
+        }
         .onChange(of: model.files) {
             // "Show in Enclosing Folder": select the item once its folder has loaded.
             if let id = pendingRevealID, model.files.contains(where: { $0.id == id }) {
@@ -146,18 +147,6 @@ struct FileBrowserView: View {
         } message: {
             Text("This permanently deletes them from your phone. It can't be undone.")
         }
-        .confirmationDialog(conflictTitle, isPresented: .init(get: { pendingUpload != nil }, set: { if !$0 { pendingUpload = nil } })) {
-            if let pending = pendingUpload {
-                Button("Replace") { transfers.push(pending.urls, serial: device.serial, to: pending.dir) }
-                let fresh = pending.urls.filter { !pending.conflicts.contains($0.lastPathComponent) }
-                if !fresh.isEmpty {
-                    Button("Skip Existing") { transfers.push(fresh, serial: device.serial, to: pending.dir) }
-                }
-                Button("Cancel", role: .cancel) {}
-            }
-        } message: {
-            Text("Replacing overwrites the copies on your phone. Folders are merged.")
-        }
         .alert("Something went wrong", isPresented: .init(get: { opError != nil }, set: { if !$0 { opError = nil } })) {
             Button("OK") {}
         } message: {
@@ -172,8 +161,8 @@ struct FileBrowserView: View {
                      open: { open([$0]) },
                      dropIntoFolder: { folder, urls in upload(urls, to: folder.path) },
                      menu: { menuSpecs(for: $0) })
-            .onCopyCommand { copySelection(cut: false); return [] }
-            .onCutCommand { copySelection(cut: true); return [] }
+            .onCopyCommand { copyProviders(cut: false) }
+            .onCutCommand { copyProviders(cut: true) }
             .onPasteCommand(of: [.fileURL, .plainText]) { _ in pasteFromMacClipboard() }
             .onDeleteCommand { if !selection.isEmpty { deleteTargets = selectedFiles } }
             .onKeyPress(.space) {
@@ -200,7 +189,10 @@ struct FileBrowserView: View {
     @ViewBuilder
     private var overlayState: some View {
         if isGlobalSearch {
-            if model.isSearching && (model.searchResults ?? []).isEmpty {
+            if let error = model.searchError, !model.isSearching {
+                ContentUnavailableView("Search didn't finish", systemImage: "exclamationmark.triangle",
+                                       description: Text(error))
+            } else if model.isSearching && (model.searchResults ?? []).isEmpty {
                 ProgressView("Searching your phone…").allowsHitTesting(false)
             } else if !model.isSearching && visibleFiles.isEmpty {
                 ContentUnavailableView.search(text: search).allowsHitTesting(false)
@@ -231,9 +223,9 @@ struct FileBrowserView: View {
 
     private var statusBar: some View {
         HStack {
-            if let busyMessage {
+            if let message = busy.last?.message {
                 ProgressView().controlSize(.mini)
-                Text(busyMessage)
+                Text(message)
             } else if selection.isEmpty {
                 if isGlobalSearch {
                     Text(model.isSearching ? "Searching…" : "\(visibleFiles.count) results" + (visibleFiles.count >= 500 ? " (showing first 500)" : ""))
@@ -382,13 +374,6 @@ struct FileBrowserView: View {
         deleteTargets.count == 1 ? "Delete “\(deleteTargets[0].name)”?" : "Delete \(deleteTargets.count) items?"
     }
 
-    private var conflictTitle: String {
-        guard let pending = pendingUpload else { return "" }
-        return pending.conflicts.count == 1
-            ? "“\(pending.conflicts.first!)” already exists on your phone"
-            : "\(pending.conflicts.count) items already exist on your phone"
-    }
-
     /// Hooks for the File / View / Go menus.
     private var menuCommands: BrowserCommands {
         BrowserCommands(
@@ -445,6 +430,11 @@ struct FileBrowserView: View {
         search = ""
         searchScope = .folder
         pendingRevealID = file.id
+        // Already in that folder: its files won't change, so select it now.
+        if file.parentPath == model.path && model.files.contains(where: { $0.id == file.id }) {
+            selection = [file.id]
+            pendingRevealID = nil
+        }
         model.navigate(to: file.parentPath)
     }
 
@@ -461,24 +451,16 @@ struct FileBrowserView: View {
     }
 
     private func upload(_ urls: [URL], to dir: String) {
-        guard !urls.isEmpty else { return }
-        if dir == model.path {
-            confirmUpload(urls, to: dir, existing: model.files)
-        } else {
-            // Dropped onto a folder: look inside it first, so nothing in there is replaced without asking.
-            Task {
-                let existing = (try? await model.list(dir)) ?? []
-                confirmUpload(urls, to: dir, existing: existing)
-            }
-        }
+        transfers.upload(urls, to: dir, browser: model)
     }
 
-    private func confirmUpload(_ urls: [URL], to dir: String, existing: [RemoteFile]) {
-        let conflicts = FileBrowserModel.uploadConflicts(urls, existing: existing)
-        if conflicts.isEmpty {
-            transfers.push(urls, serial: device.serial, to: dir)
-        } else {
-            pendingUpload = PendingUpload(urls: urls, dir: dir, conflicts: conflicts)
+    /// Like `run`, showing `message` in the status bar until it finishes.
+    private func run(_ message: String, _ action: @escaping () async throws -> Void) {
+        let id = UUID()
+        busy.append((id, message))
+        run {
+            defer { busy.removeAll { $0.id == id } }
+            try await action()
         }
     }
 
@@ -489,9 +471,7 @@ struct FileBrowserView: View {
             return
         }
         for file in files where !file.isDirectory {
-            busyMessage = "Opening \(file.name)…"
-            run {
-                defer { busyMessage = nil }
+            run("Opening \(file.name)…") {
                 let url = try await PhoneFiles.pullToTemp(serial: device.serial, file: file)
                 NSWorkspace.shared.open(url)
             }
@@ -499,9 +479,7 @@ struct FileBrowserView: View {
     }
 
     private func quickLook(_ file: RemoteFile) {
-        busyMessage = "Loading preview…"
-        run {
-            defer { busyMessage = nil }
+        run("Loading preview…") {
             quickLookURL = try await PhoneFiles.pullToTemp(serial: device.serial, file: file)
         }
     }
@@ -543,11 +521,9 @@ struct FileBrowserView: View {
     }
 
     private func takeScreenshot() {
-        busyMessage = "Taking screenshot…"
         // Wi-Fi phones without a model name are called "192.168.1.5:5555"; keep the file name Finder-safe.
         let name = dm.displayName(for: device).replacingOccurrences(of: "[/:]", with: "-", options: .regularExpression)
-        run {
-            defer { busyMessage = nil }
+        run("Taking screenshot…") {
             let data = try await ADB.screenshot(serial: device.serial)
             let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
                 .replacingOccurrences(of: ":", with: ".")
@@ -574,6 +550,15 @@ struct FileBrowserView: View {
         setPhoneClipboard(selectedFiles, cut: cut)
     }
 
+    /// Copy/Cut from the grid. SwiftUI writes what's returned to the clipboard after this, so the
+    /// change count is noted again once it has.
+    private func copyProviders(cut: Bool) -> [NSItemProvider] {
+        copySelection(cut: cut)
+        guard full, !selection.isEmpty else { return [] }
+        DispatchQueue.main.async { model.clipboardChangeCount = NSPasteboard.general.changeCount }
+        return [NSItemProvider(object: selectedFiles.map(\.path).joined(separator: "\n") as NSString)]
+    }
+
     /// ⌘V: pastes phone items copied in Cablehop, or uploads files copied in Finder.
     private func pasteFromMacClipboard() {
         let selected = selectedFiles
@@ -590,9 +575,7 @@ struct FileBrowserView: View {
 
     private func pasteFromPhoneClipboard(into dir: String) {
         let count = model.clipboard?.items.count ?? 0
-        busyMessage = "Pasting \(count) item\(count == 1 ? "" : "s")…"
-        run {
-            defer { busyMessage = nil }
+        run("Pasting \(count) item\(count == 1 ? "" : "s")…") {
             try await model.paste(into: dir)
         }
     }

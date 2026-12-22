@@ -8,13 +8,20 @@ enum SyncPlanner {
         var bytes: Int64 { copies.reduce(0) { $0 + $1.size } }
     }
 
+    /// New, a different size, or changed since it was copied. Copies keep the source's time, so only a
+    /// newer source counts; the margin covers storage that rounds times to two seconds.
+    static func needsCopy(_ source: FileStamp, over target: FileStamp?) -> Bool {
+        guard let target else { return true }
+        return source.size != target.size || source.modified > target.modified + 2
+    }
+
     static func plan(_ job: SyncJob, serial: String) async throws -> Plan {
         let localRoot = URL(fileURLWithPath: job.localPath, isDirectory: true)
         let remote = try await ADB.listFilesRecursive(serial: serial, root: job.remotePath)
             .filter { !$0.key.split(separator: "/").contains { $0.hasPrefix(".") } }
         let local = await Task.detached(priority: .userInitiated) { LocalFiles.filesRecursive(in: localRoot) }.value
 
-        let (from, to) = job.direction == .phoneToMac ? (remote, local) : (local, remote)
+        let from = (job.direction == .phoneToMac ? Array(remote.keys) : Array(local.keys)).sorted()
         if from.isEmpty {
             throw ADBError.failed(job.direction == .phoneToMac
                 ? "No files found in \(job.remotePath) on the phone."
@@ -24,12 +31,29 @@ enum SyncPlanner {
         var copies: [SyncCopy] = []
         var upToDate = 0
         let rootPath = localRoot.standardizedFileURL.path + "/"
-        for (relative, size) in from.sorted(by: { $0.key < $1.key }) {
+        // Phone storage and a normal Mac disk both ignore letter case.
+        let remoteByLowercase = Dictionary(remote.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
+        let localByLowercase = Dictionary(local.map { ($0.key.lowercased(), $0.key) }, uniquingKeysWith: { a, _ in a })
+        /// The size and time of the Mac file at `relative`, if there is one.
+        func localStamp(_ relative: String) -> FileStamp? {
+            guard let key = local[relative] != nil ? relative : localByLowercase[relative.lowercased()],
+                  let size = local[key] else { return nil }
+            let url = localRoot.appendingPathComponent(key)
+            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? nil
+            return FileStamp(size: size, modified: date?.timeIntervalSince1970 ?? 0)
+        }
+        for relative in from {
             // Phone names are cleaned before they become Mac file names (see RemotePath.safeLocalName).
             let localRelative = job.direction == .phoneToMac
                 ? relative.split(separator: "/").map { RemotePath.safeLocalName(String($0)) }.joined(separator: "/")
                 : relative
-            if to[job.direction == .phoneToMac ? localRelative : relative] == size { upToDate += 1; continue }
+            let source = job.direction == .phoneToMac ? remote[relative] : localStamp(relative)
+            guard let source else { continue }
+            let target = job.direction == .phoneToMac
+                ? localStamp(localRelative)
+                : remote[relative] ?? remoteByLowercase[relative.lowercased()]
+            if !needsCopy(source, over: target) { upToDate += 1; continue }
+            let size = source.size
             // Never let a crafted name on the phone write outside the chosen folders.
             guard !relative.isEmpty, RemotePath.isSafe("/" + relative) else { continue }
             let remotePath = RemotePath.join(job.remotePath, relative)
@@ -89,10 +113,14 @@ struct SyncView: View {
                 .padding(6)
                 HStack {
                     Spacer()
-                    Button("Save") { save(draft) }
+                    Button("Save") {
+                        save(draft)
+                        draft.id = UUID()  // whatever is entered next is a new sync, not an edit of this one
+                    }
                     Button("Sync Now") {
                         let job = draft
                         save(job)
+                        draft.id = UUID()
                         Task { await run(job) }
                     }
                     .prominentGlassButton()
@@ -165,9 +193,14 @@ struct SyncView: View {
                 let size = ByteCountFormatter.string(fromByteCount: plan.bytes, countStyle: .file)
                 status = ("Copying \(plan.copies.count) files (\(size)). \(plan.upToDate) were already up to date.", false)
             }
-            var updated = job
-            updated.lastRun = Date()
-            save(updated)
+            // Don't bring back a sync that was removed while it was being compared.
+            if jobs.contains(where: {
+                $0.id == job.id || ($0.remotePath == job.remotePath && $0.localPath == job.localPath && $0.direction == job.direction)
+            }) {
+                var updated = job
+                updated.lastRun = Date()
+                save(updated)
+            }
         } catch {
             status = (error.localizedDescription, true)
             Log.warning("Sync failed: \(error.localizedDescription)", .sync)

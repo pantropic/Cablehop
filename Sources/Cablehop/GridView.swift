@@ -10,6 +10,8 @@ struct FileGridView: View {
     let menu: (Set<RemoteFile.ID>) -> [MenuSpec]
 
     @AppStorage("gridSize") private var cellSize = 120.0
+    /// Clicks are handled in AppKit, so keyboard focus has to be moved here by hand.
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,7 +23,7 @@ struct FileGridView: View {
                             .overlay {
                                 GridItemInteraction(
                                     file: file,
-                                    onSelect: { select(file, modifiers: $0) },
+                                    onSelect: { isFocused = true; select(file, modifiers: $0) },
                                     onClickUp: { selection = [file.id] },
                                     onOpen: { open(file) },
                                     menu: { MenuSpec.menu(menu(menuSelection(for: file))) },
@@ -39,8 +41,9 @@ struct FileGridView: View {
             }
             .contentShape(Rectangle())
             .focusable()
+            .focused($isFocused)
             .focusEffectDisabled()
-            .onTapGesture { selection.removeAll() }
+            .onTapGesture { isFocused = true; selection.removeAll() }
             .contextMenu { MenuSpecView(specs: menu([])) }
             // Floating size control, like Photos.
             .overlay(alignment: .bottomTrailing) {
