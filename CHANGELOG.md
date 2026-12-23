@@ -2,6 +2,9 @@
 
 ## 2.8
 
+**Coming from 2.7 or earlier? Download this version by hand once.** The project moved to a new address
+and has a new release signing key, so older versions can't install it by themselves.
+
 ### Fixed
 - Updates and links point to the project's new address, github.com/pantropic/Cablehop.
 - adb's background server can no longer leave Cablehop waiting forever.

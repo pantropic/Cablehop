@@ -85,7 +85,7 @@ final class Updater {
     static let shared = Updater()
 
     /// Public half of the release signing key (see Scripts/sign-release.swift).
-    nonisolated static let releasePublicKey = "PUGLgiwkERfBPuSdEz7potOxIOm46p9E8McTE5Xi2Lk="
+    nonisolated static let releasePublicKey = "uryMohdNOaOfPs04vHgFLacLci1RGz6mZ2Htoc1zbdk="
 
     enum Phase: Equatable {
         case idle
