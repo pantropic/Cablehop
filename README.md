@@ -66,6 +66,10 @@ It works in two ways:
 
 You can start with file transfer and switch on the extras later. Cablehop notices and upgrades by itself.
 
+## Coming soon
+
+**Live Android screen mirroring.** See your phone's screen live on your Mac. It is not in the current release yet.
+
 ## Screenshots
 
 <table>
