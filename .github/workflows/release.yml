@@ -1,11 +1,10 @@
 name: Release
 
-# Tests and builds Cablehop on a Mac, then saves it as a DRAFT release. Nothing is public until you
-# press "Publish release" on GitHub.
+# Tests and builds Cablehop on a Mac and releases it. A signed build is published straight away.
 #
 # The in-app updater only installs releases signed with Cablehop's release key. To have this workflow sign,
 # add the contents of ~/.cablehop-release-key as a repository secret named CABLEHOP_RELEASE_KEY.
-# Without it the build still runs, but the release is unsigned.
+# Without it the build still runs, but the release is unsigned and stays a draft.
 
 on:
   workflow_dispatch:
@@ -53,9 +52,10 @@ jobs:
           name: Cablehop-${{ env.VERSION }}
           path: dist/
 
-      - name: Create the draft release
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ secrets.CABLEHOP_RELEASE_KEY != '' }}
         run: |
           awk -v v="## $VERSION" '$0 == v {found=1; next} /^## / {found=0} found' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           # A published release is never touched; an earlier draft of this version is replaced.
@@ -63,5 +63,7 @@ jobs:
             echo "::error::v$VERSION is already published. Raise the number in VERSION."; exit 1
           fi
           gh release delete "v$VERSION" --yes 2>/dev/null || true
-          gh release create "v$VERSION" dist/Cablehop-* dist/SHA256SUMS.txt* --draft \
+          state=--draft
+          [[ $SIGNED == true ]] && state=--latest
+          gh release create "v$VERSION" dist/Cablehop-* dist/SHA256SUMS.txt* "$state" \
             --target "$GITHUB_SHA" --title "Cablehop $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

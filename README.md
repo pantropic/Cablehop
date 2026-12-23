@@ -366,10 +366,10 @@ Keep a phone folder and a Mac folder up to date, for example backing up your cam
   only internet connection it makes is to ask GitHub whether a new version exists (once a day, which
   you can turn off in Settings › Updates) and to download it if you choose to. No accounts, no analytics.
 - **Updates are verified before they're installed.** Each release's checksum list is signed with
-  Cablehop's private release key, which never leaves the developer's Mac. Cablehop installs an update
+  Cablehop's private release key, which is kept as a secret of the repository's release workflow. Cablehop installs an update
   only if that signature is valid, the download matches its checksum, and the app inside is Cablehop at
-  the advertised version with an intact code signature. So even someone who took over the GitHub
-  account couldn't push a fake update. Downloads come only from this project's GitHub releases, over HTTPS.
+  the advertised version with an intact code signature. Someone who could change the repository's
+  workflows could use that key, so the GitHub account needs to stay secure. Downloads come only from this project's GitHub releases, over HTTPS.
 - **Logs stay local and private.** See [Logs and getting help](#logs-and-getting-help). Serial numbers
   are shortened and Wi-Fi pairing codes are never written down.
 - **Downloaded files are checked by macOS.** Everything copied from the phone is marked as downloaded,
