@@ -1,3 +1,5 @@
+<picture><source media="(prefers-color-scheme: light)" srcset="docs/banner-day.svg"><img src="docs/banner.svg" width="100%" alt="Cablehop: files between Android and Mac"></picture>
+
 <div align="center">
 
 <img src="docs/icon.png" width="128" height="128" alt="Cablehop icon">
